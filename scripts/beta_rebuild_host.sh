@@ -10,7 +10,7 @@
 #                          to the server. Delete the plaintext dump from the server after the run.
 #   2. api-src.tar.gz      source archive, made on your PC from the repo root. Commit the files first
 #                          (the PostgreSQL scripts are not committed yet), then:
-#                          git archive --format=tar.gz -o api-src.tar.gz HEAD services pyproject.toml uv.lock scripts infra/beta
+#                          git archive --format=tar.gz -o api-src.tar.gz HEAD services pyproject.toml uv.lock alembic.ini scripts infra/beta
 #                          The script stops before any change if a required script is missing.
 #   3. api.env             your API settings, WITHOUT any VPN_DATABASE_URL line (the script adds
 #                          it). Filled on your PC from your own secrets. Never paste values in chat.
@@ -37,6 +37,8 @@
 set -Eeuo pipefail
 export LC_ALL=C
 umask 077
+# The service runs as a non-root user with ProtectHome, so Python must not live under /root.
+export UV_PYTHON_INSTALL_DIR=/opt/detourvpn-python
 
 RESTORE_DIR=/root/restore
 APP_DIR=/opt/detourvpn-beta
@@ -65,13 +67,12 @@ fail() { printf 'refused=%s\n' "$1" >&2; exit 1; }
 # ---- preflight (read-only) -------------------------------------------------------------------
 [[ "$(id -u)" == 0 ]] || fail not_root
 grep -q '^VERSION_ID="24.04"' /etc/os-release || fail os_not_ubuntu_24_04
-[[ -f "$DUMP" ]] || fail missing_restore_dump_detourvpn_dump
+pre_restored=0
+if [[ -r "$API_ENV" ]] && grep -Eq '^VPN_DATABASE_URL=.*@127\.0\.0\.1:5432/detourvpn$' "$API_ENV"; then pre_restored=1; fi
+if (( pre_restored == 0 )); then [[ -f "$DUMP" ]] || fail missing_restore_dump_detourvpn_dump; fi
 [[ -f "$SRC_TGZ" ]] || fail missing_source_archive_api_src
 [[ -f "$OWNER_ENV" ]] || fail missing_owner_api_env
 if grep -q '^VPN_DATABASE_URL=' "$OWNER_ENV"; then fail owner_env_must_not_contain_database_url; fi
-[[ ! -e "$APP_DIR" ]] || fail app_dir_already_exists
-[[ ! -e "$UNIT_DST" ]] || fail api_unit_already_exists
-if systemctl is-active --quiet postgresql 2>/dev/null; then fail postgresql_already_running_check_first; fi
 archive_list=$(tar -tzf "$SRC_TGZ")
 for needed in scripts/beta_pg_install.sh scripts/beta_pg_restore_check.sh scripts/beta_pg_backup.sh infra/beta/detourvpn-beta-api.service uv.lock pyproject.toml; do
   grep -qx "$needed" <<<"$archive_list" || grep -qx "./$needed" <<<"$archive_list" || fail "archive_missing_$(basename "$needed")"
@@ -108,14 +109,23 @@ install -d -o root -g root -m 0755 "$APP_DIR"
 tar -xzf "$SRC_TGZ" -C "$APP_DIR"
 test -f "$APP_DIR/pyproject.toml"
 test -f "$APP_DIR/uv.lock"
+# alembic.ini lives at the repo root; the readiness check cannot find migrations without it.
+test -f "$APP_DIR/alembic.ini" || fail missing_alembic_ini_at_root
 test -f "$APP_DIR/$UNIT_SRC"
 for needed in scripts/beta_pg_install.sh scripts/beta_pg_restore_check.sh scripts/beta_pg_backup.sh; do
   test -f "$APP_DIR/$needed" || fail "missing_in_archive_$needed"
 done
+# Recreate the venv so its interpreter link points to /opt, not to /root from an earlier run.
+rm -rf -- "$APP_DIR/.venv"
 (
   cd "$APP_DIR"
   UV_PROJECT_ENVIRONMENT="$APP_DIR/.venv" "$UV" sync --frozen --no-dev --python "$PY_VERSION" >/dev/null
 )
+test -x "$APP_DIR/.venv/bin/python"
+# umask 077 makes new files private; the service user must be able to read and run them.
+chmod -R a+rX "$APP_DIR" /opt/detourvpn-python
+say "check: api python is outside /root"
+readlink -f "$APP_DIR/.venv/bin/python" | grep -q '^/opt/' || fail venv_python_not_under_opt
 say "step=deps_ok"
 
 if ! id detourvpn-beta >/dev/null 2>&1; then
@@ -129,9 +139,23 @@ say "step=user_and_dirs_ok"
 (cd "$APP_DIR" && bash scripts/beta_pg_install.sh --apply)
 say "step=postgresql_ok"
 
+# A re-run after a successful restore must not restore again (that would replace the live data).
+already_restored=0
+if [[ -r "$API_ENV" ]] && grep -Eq '^VPN_DATABASE_URL=.*@127\.0\.0\.1:5432/detourvpn$' "$API_ENV"; then
+  already_restored=1
+fi
+if (( already_restored == 0 )); then
+# The restore check needs an api.env that exists and has no local database URL yet.
+# The owner file has no VPN_DATABASE_URL, so it is installed as-is here; step 5 adds the URL.
+install -d -o root -g root -m 0700 "$ENV_DIR"
+install -o root -g root -m 0600 "$OWNER_ENV" "$API_ENV"
+
 # ---- 4. restore the dump into the live database ----------------------------------------------
 (cd "$APP_DIR" && bash scripts/beta_pg_restore_check.sh --into-live --dump "$DUMP" --apply)
 say "step=restore_ok"
+else
+  say "step=restore_skipped_already_restored"
+fi
 
 # ---- 5. API settings file (owner values + local database URL, from the roles file) -----------
 api_pw=$(sed -n 's/^PG_API_PASSWORD=//p' "$ROLES_FILE")
