@@ -1,0 +1,21 @@
+[Unit]
+Description=DetourVpn beta: daily pg_dump of the local PostgreSQL 18 database (ADR-201)
+After=postgresql@18-main.service
+Requires=postgresql@18-main.service
+
+[Service]
+Type=oneshot
+# Runs as root so dump files are root-only; pg_dump itself runs as the postgres OS user.
+ExecStart=/usr/local/sbin/detourvpn-beta-pg-backup --apply
+UMask=0077
+TimeoutStartSec=900
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/backups/detourvpn-db

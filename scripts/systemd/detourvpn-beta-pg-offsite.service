@@ -1,0 +1,10 @@
+[Unit]
+Description=DetourVPN beta: encrypt the newest database dump and copy it to Cloudflare R2
+Wants=network-online.target
+After=network-online.target detourvpn-beta-pg-backup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/beta_pg_offsite.sh --apply
+Nice=10
+IOSchedulingClass=idle

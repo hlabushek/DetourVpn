@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily off-site copy of the DetourVPN beta database dump (after the local dump at 02:37 UTC)
+
+[Timer]
+OnCalendar=*-*-* 03:10:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

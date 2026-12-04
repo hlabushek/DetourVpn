@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the DetourVpn beta pg_dump backup once per day (ADR-201)
+
+[Timer]
+# Before the existing encrypted backup timer (03:17 UTC) so the two do not overlap.
+OnCalendar=*-*-* 02:37:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=detourvpn-beta-pg-backup.service
+
+[Install]
+WantedBy=timers.target
