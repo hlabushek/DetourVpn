@@ -1,8 +1,14 @@
 # I-004: локальная БД и миграции
 
 Команды выполнять из корня. Никакого автоматического upgrade при запуске HTTP API.
-Нужен собственный PostgreSQL 17 на loopback: dev Compose или отдельно установленный
+Для разработки нужен собственный PostgreSQL 17 на loopback: dev Compose
+(`infra/compose/compose.yaml`, образ `postgres:17-bookworm`) или отдельно установленный
 локальный сервер. Если порт — SSH-forward, не направляйте его на production.
+
+Versions (checked 2026-11-28 against the repository): the dev Compose file and the old beta
+Compose file (`infra/beta/compose.yaml`) both pin `postgres:17-bookworm`. The beta API host
+(ADR-201) uses PostgreSQL 18 from the PostgreSQL apt repository, see the section
+"Beta host (PostgreSQL 18, loopback)" at the end of this file.
 
 ## Запуск с dev Compose
 
@@ -83,3 +89,46 @@ transport явно mocked только в tests; live Telegram API и насто
 Trust authentication там предназначена только для isolated loopback runner;
 dev Compose по-прежнему требует локальный пароль. Миграции не открывают admin API;
 RBAC gate default-deny, отдельное admin MFA enrollment пока не реализовано.
+
+## Beta host (PostgreSQL 18, loopback)
+
+Status: **prepared, not installed** (ADR-201, proposed). Move procedure:
+`docs/runbooks/self-hosted-postgres-migration.md`. Until the cutover, the beta API still uses
+Neon. The owner runs every command on the host; scripts are dry run unless given `--apply`.
+
+| Item | Value |
+| --- | --- |
+| Server | PostgreSQL 18 from the PostgreSQL apt repository (PGDG), Ubuntu 24.04, cluster `18/main`, unit `postgresql@18-main` |
+| Listen | `listen_addresses = '127.0.0.1'`, port 5432 (settings in `/etc/postgresql/18/main/conf.d/50-detourvpn.conf`) |
+| Auth | `password_encryption = scram-sha-256`; `pg_hba.conf` from the package: local `peer`, host `127.0.0.1/32` and `::1/128` with `scram-sha-256`. The install script refuses any other line. |
+| Logging | `log_statement = none`, `log_min_error_statement = panic`, `log_parameter_max_length_on_error = 0` (no SQL text or parameters in the server log) |
+| Database | `detourvpn`, owner `vpn_migrator`; `CONNECT` revoked from `PUBLIC` |
+| `vpn_migrator` | LOGIN, NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; owns schema `public`; used only for migrations (`scripts/closed_migrate.py`) |
+| `vpn_api` | Same attributes; `CONNECT` on `detourvpn`, `USAGE` on `public`, no `CREATE` on `public` or the database; table rights through `ALTER DEFAULT PRIVILEGES FOR ROLE vpn_migrator` (as in `infra/beta/postgres-init.sh`); `closed_migrate.py` revocations on `alembic_version` and `quota_ledger` |
+| Secrets | `/etc/detourvpn-beta/db-roles.env`, root:root, mode 600. Holds the two passwords, `VPN_DATABASE_URL` (migrator URL) and `VPN_API_DATABASE_URL` (runtime URL). Never print it. |
+| Backups | `/var/backups/detourvpn-db/` (root, 700), daily `detourvpn-<UTC>.dump` (`pg_dump -Fc`), newest 7 kept; `neon-<UTC>.dump` copies are never rotated |
+
+Scripts (copy them to the host, run as root, each is dry run by default):
+
+- `scripts/beta_pg_install.sh [--apply]`: installs the server, settings, roles and database.
+  Idempotent. Prints only object names, the least-privilege check and
+  `systemctl is-active postgresql`. Does not read or change `/etc/detourvpn-beta/api.env`.
+- `scripts/beta_pg_backup.sh [--apply]`: one local backup plus rotation.
+  `--neon-copy` dumps Neon using the URL in `api.env` (password through the environment only).
+  `--install-timer` installs `scripts/systemd/detourvpn-beta-pg-backup.service` and `.timer`
+  (daily 02:37 UTC, before the existing encrypted backup at 03:17 UTC).
+- `scripts/beta_pg_restore_check.sh [--apply]`: restores the newest dump into the scratch
+  database `detourvpn_restore_check`, prints the Alembic revision and row counts, drops it.
+  `--into-live --dump FILE` replaces the local `detourvpn` contents during the migration only;
+  it refuses once `api.env` points at a loopback database.
+
+The API URL rules do not change: `parse_database_url` (`services/api/src/vpn_api/db/url.py`)
+accepts `127.0.0.1`/`localhost`/`::1` only without query parameters and then turns TLS off;
+`environment=closed` additionally requires user `vpn_api` with a password, and
+`readiness.database_ready` checks the role attributes and the missing `CREATE` rights above.
+Runtime URL shape (placeholder only): `postgresql+psycopg://vpn_api:<LOCAL_PASSWORD>@127.0.0.1:5432/detourvpn`.
+The generated passwords are hex, so no URL encoding is needed.
+
+Not verified: the scripts were checked with `bash -n` and read through only. They have not
+run on Ubuntu 24.04 or against PostgreSQL 18. The old Compose database
+(`detourvpn-beta-database.service`, loopback port 25433) is left as it is.

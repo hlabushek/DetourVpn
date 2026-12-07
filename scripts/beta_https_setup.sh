@@ -56,15 +56,19 @@ done
 [[ "$(id -u)" == 0 ]] || fail not_root
 grep -q '^VERSION_ID="24.04"' /etc/os-release || fail os_not_ubuntu_24_04
 [[ "$ip" =~ $IPV4_RE ]] || fail ip_argument_missing_or_invalid
-if (( expose )); then
-  [[ "$node_ip" =~ $IPV4_RE ]] || fail node_ip_required_with_expose_api
-fi
-# --node-ips "A B": node paths only (v3 window agent POSTs) from these addresses. No user API paths.
+# --node-ips "A B": node paths (v3 window agent POSTs) from these addresses.
+# With --expose-api the user API paths are also opened, and node paths use this same list.
 node_mode=0
 if [[ -n "$node_ips" ]]; then
-  (( expose == 0 )) || fail node_ips_and_expose_api_are_exclusive
   for n in $node_ips; do [[ "$n" =~ $IPV4_RE ]] || fail bad_address_in_node_ips; done
-  node_mode=1
+  if (( expose )); then
+    node_ip="$node_ips"
+  else
+    node_mode=1
+  fi
+fi
+if (( expose )) && [[ -z "$node_ips" ]]; then
+  [[ "$node_ip" =~ $IPV4_RE ]] || fail node_ip_required_with_expose_api
 fi
 ip -4 -o address show | grep -q " $ip/" || fail ip_not_on_this_host
 test -f "$APP/infra/beta/Caddyfile.ip-bootstrap" || fail app_files_missing_rebuild_first
