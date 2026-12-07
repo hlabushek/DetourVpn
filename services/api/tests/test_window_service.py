@@ -36,7 +36,13 @@ from vpn_api import operations as ops
 from vpn_api.auth.contracts import TokenResponse
 from vpn_api.auth.security import AuthError
 from vpn_api.db.connection import transaction
-from vpn_api.db.models import PeerConnection, PeerRuntimeEpoch, PeerWindowHold, VPNNode
+from vpn_api.db.models import (
+    PeerConnection,
+    PeerRuntimeEpoch,
+    PeerWindowHold,
+    PeerWindowReceipt,
+    VPNNode,
+)
 from vpn_api.devices import DeviceInput, register_device
 from vpn_api.main import create_app
 from vpn_api.nodes.contracts import ProvisionNodeInput, ProvisionNodeResult
@@ -580,12 +586,48 @@ def test_cross_owner_and_cross_node_receipts_fail_closed(harness: Harness) -> No
         )
     foreign_node, foreign_manifest = inventory(h)
     foreign_runtime = boot(h, foreign_node, foreign_manifest)
-    # ADR-173: a foreign receipt is refused alone (never acknowledged or settled), not the poll.
-    refused = poll(h, foreign_node, foreign_manifest, foreign_runtime, receipts=[close(grant, 123)])
-    assert refused.acknowledged_receipts == []
+    # Owner decision 2026-12-07 (variant A): a foreign receipt is acknowledged, never settled.
+    foreign = close(grant, 123)
+    result = poll(h, foreign_node, foreign_manifest, foreign_runtime, receipts=[foreign])
+    assert [r.window_id for r in result.acknowledged_receipts] == [foreign.window_id]
     assert poll(h, node, selected, runtime).commands[0].grant == grant
     with transaction(h.engine) as session:
         assert session.scalar(select(func.count()).select_from(PeerWindowHold)) == 1
+
+
+def test_unknown_window_receipt_is_acknowledged_without_settlement(harness: Harness) -> None:
+    # Owner decision 2026-12-07 (amends ADR-173): a receipt whose window exists nowhere is
+    # acknowledged so the node stops resending it; nothing is settled or charged.
+    h = harness
+    node, selected = inventory(h)
+    runtime = boot(h, node, selected)
+    user = request(h, selected, 333)
+    _, grant = create(h, selected, user)
+    unknown = close(grant, 123).model_copy(update={"window_id": uuid4()})
+    result = poll(h, node, selected, runtime, receipts=[unknown])
+    assert [r.window_id for r in result.acknowledged_receipts] == [unknown.window_id]
+    with transaction(h.engine) as session:
+        assert session.scalar(select(func.count()).select_from(PeerWindowReceipt)) == 0
+        assert session.scalar(select(func.count()).select_from(PeerWindowHold)) == 1
+
+
+def test_conflicting_window_receipt_is_acknowledged_without_ledger_write(harness: Harness) -> None:
+    # Owner decision 2026-12-07 (variant A): the first settlement stands; a later conflicting
+    # receipt for the same window is acknowledged so it stops blocking the queue.
+    h = harness
+    node, selected = inventory(h)
+    runtime = boot(h, node, selected)
+    user = request(h, selected, 444)
+    _, grant = create(h, selected, user)
+    first = close(grant, 123)
+    poll(h, node, selected, runtime, receipts=[first])
+    conflicting = close(grant, 456)
+    result = poll(h, node, selected, runtime, receipts=[conflicting])
+    assert [r.window_id for r in result.acknowledged_receipts] == [conflicting.window_id]
+    with transaction(h.engine) as session:
+        stored = session.get(PeerWindowReceipt, grant.window_id)
+        assert stored is not None and stored.observed_bytes == 123
+        assert session.scalar(select(func.count()).select_from(PeerWindowReceipt)) == 1
 
 
 def enable_http(h: Harness, selected: WindowNode, directory: Path) -> None:

@@ -616,12 +616,21 @@ def poll_windows(
         raise NodeError("window_operator_manifest_changed")
     # Every user lock in deterministic UUID order, before any connection/lot lock.
     holds: dict[UUID, PeerWindowHold] = {}
+    acknowledged: list = []
     for receipt in body.receipts:
         hold = session.get(PeerWindowHold, receipt.window_id)
-        if hold is None or hold.node_id != node.id:
-            # ADR-173: one unknown or foreign receipt is refused alone (never acknowledged);
-            # the node's other receipts and windows keep moving.
-            poll_item_failed("window_receipt_not_found")
+        if hold is None:
+            # Owner decision 2026-12-07 (amends ADR-173): a receipt for a window that exists
+            # nowhere cannot settle or charge anything. Acknowledge it so the node stops
+            # resending it (head-of-line block). Logged with a fixed code only, never settled.
+            logger.warning("window_receipt_unknown_acknowledged")
+            acknowledged.append(receipt)
+            continue
+        if hold.node_id != node.id:
+            # Owner decision 2026-12-07 (variant A): this node can never settle a window
+            # held by another node; acknowledge without any ledger write so it stops blocking.
+            logger.warning("window_receipt_foreign_acknowledged")
+            acknowledged.append(receipt)
             continue
         holds[receipt.window_id] = hold
     candidates = list(
@@ -637,7 +646,6 @@ def poll_windows(
     owners = {hold.user_id for hold in holds.values()} | {c.user_id for c in candidates}
     for owner in sorted(owners):
         LedgerService._lock_owner(session, owner, active=False)
-    acknowledged = []
     for receipt in body.receipts:
         hold = holds.get(receipt.window_id)
         if hold is None:
@@ -651,7 +659,15 @@ def poll_windows(
                 if connection is not None and connection.window_id == hold.id:
                     connection.state = "closed"
         except POLL_ITEM_ERRORS as error:
-            poll_item_failed(error_code(error))
+            code = error_code(error)
+            if code == "window_receipt_conflict":
+                # Owner decision 2026-12-07 (variant A): the window is already settled from the
+                # first receipt. The conflicting one is acknowledged WITHOUT a ledger write, so
+                # it stops blocking the node's queue. The stored settlement stands.
+                logger.warning("window_receipt_conflict_acknowledged")
+                acknowledged.append(receipt)
+                continue
+            poll_item_failed(code)
             continue
         acknowledged.append(receipt)
     session.flush()

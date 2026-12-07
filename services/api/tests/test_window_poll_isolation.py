@@ -61,13 +61,16 @@ def test_bad_receipt_and_inconsistent_connection_are_skipped_alone(
     assert receipts == 1
 
 
-def test_foreign_receipt_is_refused_without_failing_the_poll(harness: Harness) -> None:
+def test_foreign_receipt_is_acknowledged_without_settlement(harness: Harness) -> None:
+    # Owner decision 2026-12-07 (variant A): acknowledged so it stops blocking; never settled.
     h = harness
     node, selected = inventory(h)
     runtime = boot(h, node, selected)
     _, grant = create(h, selected, request(h, selected, 344))
     foreign_node, foreign_manifest = inventory(h)
     foreign_runtime = boot(h, foreign_node, foreign_manifest)
-    result = poll(h, foreign_node, foreign_manifest, foreign_runtime, receipts=[close(grant, 123)])
-    assert result.acknowledged_receipts == [] and result.commands == []
+    foreign = close(grant, 123)
+    result = poll(h, foreign_node, foreign_manifest, foreign_runtime, receipts=[foreign])
+    assert [r.window_id for r in result.acknowledged_receipts] == [foreign.window_id]
+    assert result.commands == []
     assert poll(h, node, selected, runtime).commands[0].grant == grant
