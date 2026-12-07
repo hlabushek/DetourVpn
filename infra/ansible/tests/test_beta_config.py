@@ -91,7 +91,8 @@ def test_beta_ingress_hides_internal_routes_and_bootstrap_does_not_proxy() -> No
     # Admin is never exposed on the public IP listener (owner decision 2026-12-08).
     assert "/api/admin" not in api_matcher
     assert "/admin" not in api_matcher
-    assert "/api/v1/telegram/webhook" not in api_matcher
+    # Telegram calls the webhook from the internet; the API rejects it without the secret token.
+    assert "/api/v1/telegram/webhook" in api_matcher
     fallback = https_site.split("handle {", maxsplit=1)[-1]
     assert "respond 404" in fallback
     assert "reverse_proxy" not in fallback
