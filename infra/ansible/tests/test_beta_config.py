@@ -86,9 +86,11 @@ def test_beta_ingress_hides_internal_routes_and_bootstrap_does_not_proxy() -> No
         "/api/v1/rewards/*",
         "/api/v1/referrals",
         "/api/v1/referrals/*",
-        "/api/admin/v1/*",
     ):
         assert path in api_matcher
+    # Admin is never exposed on the public IP listener (owner decision 2026-12-08).
+    assert "/api/admin" not in api_matcher
+    assert "/admin" not in api_matcher
     assert "/api/v1/telegram/webhook" not in api_matcher
     fallback = https_site.split("handle {", maxsplit=1)[-1]
     assert "respond 404" in fallback

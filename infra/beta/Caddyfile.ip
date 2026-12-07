@@ -48,7 +48,6 @@ https://{$DETOURVPN_BETA_IP} {
 		path /api/v1/app/*
 		path /api/v1/tunnels /api/v1/tunnels/* /api/v1/window-tunnels /api/v1/window-tunnels/*
 		path /api/v1/plans /api/v1/subscriptions /api/v1/rewards/* /api/v1/referrals /api/v1/referrals/*
-		path /admin /admin/* /api/admin/v1/*
 	}
 	handle @beta_api {
 		reverse_proxy 127.0.0.1:28000 {
