@@ -12,8 +12,24 @@ WELCOME_TEXT = (
 )
 
 
+LOGIN_PROMPT = (
+    "Продолжите вход в Mini App. Код придёт в личный чат с ботом; "
+    "введите его только в Android-приложении. Не пересылайте код."
+)
+
+
 def _cb(text: str, data: str) -> dict[str, Any]:
     return {"text": text, "callback_data": data}
+
+
+def login_markup(mini_app_url: str, attempt: str) -> dict[str, Any]:
+    """Buttons under a login code: continue in the Mini App (if configured) and back to menu."""
+    rows: list[list[dict[str, Any]]] = []
+    if mini_app_url:
+        login_url = f"{mini_app_url}#login_attempt={attempt}"
+        rows.append([{"text": "Продолжить вход", "web_app": {"url": login_url}}])
+    rows.append([_cb("‹ Главное меню", "home")])
+    return {"inline_keyboard": rows}
 
 
 def menu_view(

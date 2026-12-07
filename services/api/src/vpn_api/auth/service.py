@@ -10,7 +10,7 @@ from sqlalchemy import Engine, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from vpn_api.auth.bot_menu import PAGES, WELCOME_TEXT, menu_view
+from vpn_api.auth.bot_menu import LOGIN_PROMPT, PAGES, WELCOME_TEXT, login_markup, menu_view
 from vpn_api.auth.contracts import (
     StartResponse,
     TelegramCallbackQuery,
@@ -376,6 +376,8 @@ class AuthService:
                 reply_markup = None
                 if prepared.issued and prepared.generation is not None:
                     delivery_attempt = (request_id, prepared.generation)
+                    reply = f"{LOGIN_PROMPT}\n\n{prepared.message}"
+                    reply_markup = login_markup(self.settings.telegram_mini_app_url, command[1])
         status: str = "sent"
         try:
             if reply_markup is None:

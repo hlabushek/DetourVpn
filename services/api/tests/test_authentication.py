@@ -632,7 +632,14 @@ def test_start_with_login_code_keeps_login_path(harness: Harness) -> None:
     start = begin(h)
     assert webhook(h, bot_update(start)) == "processed"
     assert re.search(r"Код входа: [0-9]{8}", h.sender.messages[-1][1])
-    assert h.sender.markups[-1] is None
+    assert h.sender.messages[-1][1].startswith("Продолжите вход в Mini App.")
+    markup = h.sender.markups[-1]
+    assert markup is not None
+    web_app = [b for row in markup["inline_keyboard"] for b in row if "web_app" in b]
+    assert len(web_app) == 1
+    assert web_app[0]["text"] == "Продолжить вход"
+    assert web_app[0]["web_app"]["url"].startswith("https://example.test/mini-app/#login_attempt=")
+    assert markup["inline_keyboard"][-1] == [{"text": "‹ Главное меню", "callback_data": "home"}]
 
 
 def callback_update(data: str, subject: int = 2**40) -> TelegramUpdate:
