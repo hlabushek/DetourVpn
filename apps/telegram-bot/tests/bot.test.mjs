@@ -27,7 +27,8 @@ test('start returns welcome and the configured beta Mini App button', async () =
   assert.equal(calls[0].method, 'sendMessage');
   assert.equal(calls[0].params.protect_content, true);
   assert.match(calls[0].params.text, /DetourVpn/);
-  assert.equal(calls[0].params.reply_markup.inline_keyboard[0][0].web_app.url, config.miniAppUrl);
+  // Empty miniAppUrl (no public Mini App yet) must show the cabinet callback, not a dead link.
+  assert.equal(calls[0].params.reply_markup.inline_keyboard[0][0].web_app?.url ?? '', config.miniAppUrl);
   assert.equal(calls[0].params.parse_mode, undefined);
 });
 
@@ -116,10 +117,15 @@ test('private user text and code-like strings are never echoed or persisted', as
 test('login challenge exposes its ID only in the Mini App fragment', async () => {
   const attempt = '0123456789abcdef0123456789abcdef';
   await message(...input(`/start ${attempt}`));
-  assert.match(calls[0].params.text, /Продолжите вход в Mini App/);
-  assert.equal(calls[0].params.reply_markup.inline_keyboard[0][0].web_app.url,
-    `${config.miniAppUrl}#login_attempt=${attempt}`);
   assert.ok(!calls[0].params.text.includes(attempt));
+  if (config.miniAppUrl) {
+    assert.match(calls[0].params.text, /Продолжите вход в Mini App/);
+    assert.equal(calls[0].params.reply_markup.inline_keyboard[0][0].web_app.url,
+      `${config.miniAppUrl}#login_attempt=${attempt}`);
+  } else {
+    // No public Mini App configured: no login button may be offered at all.
+    assert.doesNotMatch(JSON.stringify(calls[0].params.reply_markup), /login_attempt/);
+  }
 });
 
 test('valid login challenge opens only the configured Mini App fragment', async () => {
