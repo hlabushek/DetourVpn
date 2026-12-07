@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
     Index,
     Integer,
     MetaData,
@@ -1250,3 +1251,23 @@ class ReferralAward(Base):
     reward_bytes: Mapped[int] = mapped_column(BigInteger)
     balance_after_bytes: Mapped[int] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UnsettledWindowReceipt(Base):
+    """Evidence for a receipt acknowledged without settlement (migration 0030). No foreign keys."""
+
+    __tablename__ = "unsettled_window_receipts"
+    __table_args__ = (
+        CheckConstraint(
+            "reason IN ('unknown_hold', 'foreign_node', 'conflict')",
+            name="ck_unsettled_window_receipts_reason",
+        ),
+        Index("ix_unsettled_window_receipts_window", "window_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    node_id: Mapped[UUID] = mapped_column()
+    window_id: Mapped[UUID] = mapped_column()
+    reason: Mapped[str] = mapped_column(Text)
+    receipt: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

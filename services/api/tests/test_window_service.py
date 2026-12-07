@@ -41,6 +41,7 @@ from vpn_api.db.models import (
     PeerRuntimeEpoch,
     PeerWindowHold,
     PeerWindowReceipt,
+    UnsettledWindowReceipt,
     VPNNode,
 )
 from vpn_api.devices import DeviceInput, register_device
@@ -608,6 +609,7 @@ def test_unknown_window_receipt_is_acknowledged_without_settlement(harness: Harn
     assert [r.window_id for r in result.acknowledged_receipts] == [unknown.window_id]
     with transaction(h.engine) as session:
         assert session.scalar(select(func.count()).select_from(PeerWindowReceipt)) == 0
+        assert session.scalar(select(func.count()).select_from(UnsettledWindowReceipt)) == 1
         assert session.scalar(select(func.count()).select_from(PeerWindowHold)) == 1
 
 

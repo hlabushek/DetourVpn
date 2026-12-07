@@ -26,6 +26,7 @@ from vpn_api.db.models import (
     PeerWindowReceipt,
     QuotaFundingLot,
     Tunnel,
+    UnsettledWindowReceipt,
     User,
     VPNNode,
 )
@@ -39,6 +40,7 @@ from vpn_api.tunnels.v3_contracts import (
     MAX_WINDOW_SECONDS,
     MIN_WINDOW_SECONDS,
     RENEWAL_MARGIN_SECONDS,
+    ClosedWindow,
     ContractError,
     FrozenInput,
     WindowCommand,
@@ -597,6 +599,18 @@ def poll_item_failed(code: str) -> None:
     logger.warning("window_poll_item_failed code=%s", code)
 
 
+def keep_unsettled(session: Session, node_id: UUID, receipt: ClosedWindow, reason: str) -> None:
+    """Evidence for a receipt acknowledged without settlement; no ledger write, no charge."""
+    session.add(
+        UnsettledWindowReceipt(
+            node_id=node_id,
+            window_id=receipt.window_id,
+            reason=reason,
+            receipt=receipt.model_dump_json(),
+        )
+    )
+
+
 def poll_windows(
     session: Session,
     selected: WindowNode,
@@ -620,16 +634,18 @@ def poll_windows(
     for receipt in body.receipts:
         hold = session.get(PeerWindowHold, receipt.window_id)
         if hold is None:
-            # Owner decision 2026-12-07 (amends ADR-173): a receipt for a window that exists
-            # nowhere cannot settle or charge anything. Acknowledge it so the node stops
-            # resending it (head-of-line block). Logged with a fixed code only, never settled.
+            # Owner decision 2026-12-07 (amends ADR-173): a receipt for a window that is not in
+            # the database cannot settle. Acknowledge so the node queue moves, but keep the full
+            # receipt as evidence for manual reconciliation (never charged here).
             logger.warning("window_receipt_unknown_acknowledged")
+            keep_unsettled(session, node.id, receipt, "unknown_hold")
             acknowledged.append(receipt)
             continue
         if hold.node_id != node.id:
             # Owner decision 2026-12-07 (variant A): this node can never settle a window
-            # held by another node; acknowledge without any ledger write so it stops blocking.
+            # held by another node; acknowledge without any ledger write, keeping the evidence.
             logger.warning("window_receipt_foreign_acknowledged")
+            keep_unsettled(session, node.id, receipt, "foreign_node")
             acknowledged.append(receipt)
             continue
         holds[receipt.window_id] = hold
@@ -665,6 +681,7 @@ def poll_windows(
                 # first receipt. The conflicting one is acknowledged WITHOUT a ledger write, so
                 # it stops blocking the node's queue. The stored settlement stands.
                 logger.warning("window_receipt_conflict_acknowledged")
+                keep_unsettled(session, node.id, receipt, "conflict")
                 acknowledged.append(receipt)
                 continue
             poll_item_failed(code)

@@ -43,6 +43,7 @@ def test_empty_database_upgrade_repeat_and_no_schema_drift(engine: Engine) -> No
     command.upgrade(config, "head")
     assert set(inspect(engine).get_table_names()) == {
         "users",
+        "unsettled_window_receipts",
         "auth_identities",
         "alembic_version",
         "login_attempts",
