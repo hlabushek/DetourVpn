@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -45,12 +46,18 @@ class FakeTelegramSender:
 
     def __init__(self) -> None:
         self.messages: list[tuple[int, str]] = []
+        self.markups: list[dict[str, Any] | None] = []
+        self.answered: list[str] = []
         self.fail = False
 
-    def send(self, chat_id: int, text: str) -> None:
+    def send(self, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None) -> None:
         if self.fail:
             raise DeliveryUnknown
         self.messages.append((chat_id, text))
+        self.markups.append(reply_markup)
+
+    def answer_callback(self, callback_id: str) -> None:
+        self.answered.append(callback_id)
 
 
 @dataclass
@@ -586,3 +593,75 @@ def test_auth_configuration_fails_closed() -> None:
         Settings(_env_file=None, enable_auth=True)
     with TestClient(create_app(Settings(_env_file=None))) as client:
         assert client.post("/api/v1/auth/start").status_code == 503
+
+
+def plain_start(subject: int = 2**40) -> TelegramUpdate:
+    return bot_update(None, subject)
+
+
+def buttons(markup: dict[str, Any] | None) -> list[dict[str, Any]]:
+    assert markup is not None
+    return [button for row in markup["inline_keyboard"] for button in row]
+
+
+def test_plain_start_shows_welcome_menu_with_cabinet_button(harness: Harness) -> None:
+    h = harness
+    object.__setattr__(h.settings, "telegram_mini_app_url", "https://example.test/mini-app/")
+    assert webhook(h, plain_start()) == "processed"
+    assert h.sender.messages[-1][1].startswith("DetourVpn\nВаш маршрут под контролем.")
+    found = buttons(h.sender.markups[-1])
+    assert found[0] == {
+        "text": "◈ Открыть кабинет",
+        "web_app": {"url": "https://example.test/mini-app/"},
+    }
+    assert {"Как подключиться", "Помощь", "Данные и приватность", "↓ Android"} <= {
+        button["text"] for button in found
+    }
+
+
+def test_plain_start_without_mini_app_url_omits_web_app_button(harness: Harness) -> None:
+    h = harness
+    assert webhook(h, plain_start()) == "processed"
+    assert h.sender.messages[-1][1].startswith("DetourVpn\n")
+    assert all("web_app" not in button for button in buttons(h.sender.markups[-1]))
+
+
+def test_start_with_login_code_keeps_login_path(harness: Harness) -> None:
+    h = harness
+    object.__setattr__(h.settings, "telegram_mini_app_url", "https://example.test/mini-app/")
+    start = begin(h)
+    assert webhook(h, bot_update(start)) == "processed"
+    assert re.search(r"Код входа: [0-9]{8}", h.sender.messages[-1][1])
+    assert h.sender.markups[-1] is None
+
+
+def callback_update(data: str, subject: int = 2**40) -> TelegramUpdate:
+    return TelegramUpdate.model_validate(
+        {
+            "update_id": secrets.randbelow(2**50),
+            "callback_query": {
+                "id": "cb-" + secrets.token_hex(4),
+                "from": {"id": subject, "is_bot": False},
+                "message": {"chat": {"id": subject, "type": "private"}},
+                "data": data,
+            },
+        }
+    )
+
+
+def test_menu_callback_answers_and_sends_section(harness: Harness) -> None:
+    h = harness
+    update = callback_update("help")
+    assert webhook(h, update) == "processed"
+    assert h.sender.answered == [update.callback_query.id]  # type: ignore[union-attr]
+    assert h.sender.messages[-1][1].startswith("Помощь\n\nНет подключения?")
+    assert buttons(h.sender.markups[-1])[-1] == {"text": "‹ Главное меню", "callback_data": "home"}
+    assert webhook(h, update) == "duplicate"
+    assert len(h.sender.messages) == 1
+
+
+@pytest.mark.parametrize("data", ["unknown", "login", ""])
+def test_menu_callback_ignores_unknown_data(harness: Harness, data: str) -> None:
+    h = harness
+    assert webhook(h, callback_update(data)) == "ignored"
+    assert h.sender.messages == [] and h.sender.answered == []

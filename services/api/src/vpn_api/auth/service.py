@@ -3,14 +3,17 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import Engine, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from vpn_api.auth.bot_menu import PAGES, WELCOME_TEXT, menu_view
 from vpn_api.auth.contracts import (
     StartResponse,
+    TelegramCallbackQuery,
     TelegramUpdate,
     TokenResponse,
     WebhookResponse,
@@ -316,6 +319,8 @@ class AuthService:
 
     def webhook(self, payload: TelegramUpdate, network: str) -> WebhookResponse:
         self.rate("webhook", network)
+        if payload.callback_query is not None:
+            return self.menu_callback(payload, payload.callback_query)
         message = payload.message
         if (
             message is None
@@ -341,7 +346,8 @@ class AuthService:
         )
         if command is None:
             return WebhookResponse(status="ignored")
-        reply = "Начните вход в нашем приложении и откройте ссылку на бота из него."
+        reply = WELCOME_TEXT
+        reply_markup: dict[str, Any] | None = self.menu("home")[1]
         delivery_attempt: tuple[UUID, int] | None = None
         with transaction(self.engine) as session:
             now = database_now(session)
@@ -367,11 +373,15 @@ class AuthService:
                 request_id = UUID(hex=command[1])
                 prepared = self.prepare_login_code(session, request_id, message.sender.id)
                 reply = prepared.message
+                reply_markup = None
                 if prepared.issued and prepared.generation is not None:
                     delivery_attempt = (request_id, prepared.generation)
         status: str = "sent"
         try:
-            self.sender.send(message.chat.id, reply)
+            if reply_markup is None:
+                self.sender.send(message.chat.id, reply)
+            else:
+                self.sender.send(message.chat.id, reply, reply_markup=reply_markup)
         except DeliveryUnknown:
             status = "unknown"
         with transaction(self.engine) as session:
@@ -398,6 +408,64 @@ class AuthService:
                         delivery_recorded_at=now,
                     )
                 )
+        return WebhookResponse(status="delivery_unknown" if status == "unknown" else "processed")
+
+    def menu(self, page: str) -> tuple[str, dict[str, Any]]:
+        return menu_view(
+            page,
+            self.settings.telegram_mini_app_url,
+            self.settings.telegram_android_url,
+            self.settings.telegram_support_url,
+        )
+
+    def menu_callback(
+        self, payload: TelegramUpdate, query: TelegramCallbackQuery
+    ) -> WebhookResponse:
+        """Menu button press: answer it and send the section. Touches no login state."""
+        chat = query.message.chat if query.message is not None else None
+        if (
+            chat is None
+            or query.sender.is_bot
+            or chat.type != "private"
+            or chat.id != query.sender.id
+            or query.data not in PAGES
+        ):
+            return WebhookResponse(status="ignored")
+        with transaction(self.engine) as session:
+            now = database_now(session)
+            claimed = session.scalar(
+                insert(BotUpdate)
+                .values(
+                    bot_id=self.settings.telegram_bot_id,
+                    update_id=payload.update_id,
+                    created_at=now,
+                    status="claimed",
+                )
+                .on_conflict_do_nothing()
+                .returning(BotUpdate.update_id)
+            )
+            if claimed is None:
+                return WebhookResponse(status="duplicate")
+        status = "sent"
+        try:
+            # The answer only stops the button spinner; its failure must not block the section.
+            try:
+                self.sender.answer_callback(query.id)
+            except DeliveryUnknown:
+                pass
+            text, markup = self.menu(query.data)
+            self.sender.send(chat.id, text, reply_markup=markup)
+        except DeliveryUnknown:
+            status = "unknown"
+        with transaction(self.engine) as session:
+            session.execute(
+                update(BotUpdate)
+                .where(
+                    BotUpdate.bot_id == self.settings.telegram_bot_id,
+                    BotUpdate.update_id == payload.update_id,
+                )
+                .values(status=status)
+            )
         return WebhookResponse(status="delivery_unknown" if status == "unknown" else "processed")
 
     def issue_tokens(self, session: Session, family: SessionFamily, now: datetime) -> TokenResponse:

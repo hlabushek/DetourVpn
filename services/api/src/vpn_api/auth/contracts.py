@@ -90,6 +90,18 @@ class TelegramMessage(BaseModel):
     business_connection_id: object | None = None
 
 
+class TelegramCallbackMessage(BaseModel):
+    chat: TelegramChat
+
+
+class TelegramCallbackQuery(BaseModel):
+    id: str = Field(min_length=1, max_length=128)
+    sender: TelegramUser = Field(alias="from")
+    message: TelegramCallbackMessage | None = None
+    data: str = Field(default="", max_length=64)
+
+
 class TelegramUpdate(BaseModel):
     update_id: int = Field(strict=True, ge=0, lt=2**63)
     message: TelegramMessage | None = None
+    callback_query: TelegramCallbackQuery | None = None

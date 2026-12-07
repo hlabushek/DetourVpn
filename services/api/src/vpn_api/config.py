@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_bot_username: str = ""
     telegram_bot_id: int = 0
+    # Bot welcome menu links. Empty = the matching button is omitted. HTTPS only.
+    telegram_mini_app_url: str = Field(default="", max_length=256)
+    telegram_android_url: str = Field(default="", max_length=256)
+    telegram_support_url: str = Field(default="", max_length=256)
     initial_quota_bytes: int = Field(default=0, ge=0, le=2**63 - 1)
     # Active devices per account; a later plan entitlement may replace it (ADR-093).
     device_limit: int = Field(default=5, ge=1, le=50)
@@ -54,6 +58,13 @@ class Settings(BaseSettings):
     # ADR-171: the local reverse proxy (Caddy) whose X-Forwarded-For is trusted for rate
     # limiting. Unset = never trust the header (direct peer only, the previous behaviour).
     trusted_proxy_address: IPvAnyAddress | None = None
+
+    @field_validator("telegram_mini_app_url", "telegram_android_url", "telegram_support_url")
+    @classmethod
+    def validate_menu_url(cls, value: str) -> str:
+        if value and not (value.startswith("https://") and value.isascii() and " " not in value):
+            raise ValueError("Bot menu URLs must be HTTPS")
+        return value
 
     @model_validator(mode="after")
     def validate_window_tunnels(self) -> "Settings":
