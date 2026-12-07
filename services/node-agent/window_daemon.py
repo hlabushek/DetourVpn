@@ -385,7 +385,7 @@ def main() -> int:
                     identity_failures = 0
                 except RuntimeFault as fault:
                     if not failed:
-                        print('{"event":"control_unavailable"}', flush=True)
+                        print(json.dumps({"event": "control_unavailable", "code": str(fault)}), flush=True)
                     failed = True
                     if str(fault) == RUNTIME_MISMATCH:
                         # ADR-170: the server no longer knows this runtime (for example after a
