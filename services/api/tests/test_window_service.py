@@ -630,6 +630,8 @@ def test_conflicting_window_receipt_is_acknowledged_without_ledger_write(harness
         stored = session.get(PeerWindowReceipt, grant.window_id)
         assert stored is not None and stored.observed_bytes == 123
         assert session.scalar(select(func.count()).select_from(PeerWindowReceipt)) == 1
+        evidence = session.scalars(select(UnsettledWindowReceipt)).all()
+        assert [(e.reason, e.window_id) for e in evidence] == [("conflict", conflicting.window_id)]
 
 
 def enable_http(h: Harness, selected: WindowNode, directory: Path) -> None:
