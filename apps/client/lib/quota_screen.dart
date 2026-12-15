@@ -1,8 +1,11 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'quota.dart';
 import 'orbit_theme.dart';
 import 'orbit_widgets.dart';
+import 'platform_info.dart';
+import 'traffic_ledger_chart.dart';
 import 'ui/components.dart';
 import 'ui/glass_nav.dart';
 import 'ui/motion.dart';
@@ -19,9 +22,11 @@ class QuotaScreen extends StatelessWidget {
     super.key,
     required this.controller,
     this.embedded = false,
+    this.trafficRateCard,
   });
   final QuotaController controller;
   final bool embedded;
+  final Widget? trafficRateCard;
 
   @override
   Widget build(BuildContext context) => Theme(
@@ -81,6 +86,21 @@ class QuotaScreen extends StatelessWidget {
               icon: const Icon(Icons.refresh_rounded),
             ),
           ),
+          // Keep the measurement widget at a fixed list position when the
+          // independent balance refresh inserts progress or error rows.
+          if (trafficRateCard != null) ...[
+            trafficRateCard!,
+            const SizedBox(height: 16),
+          ],
+          // Keep the period stable when a progress/error row appears on paging.
+          if (embedded &&
+              !isWindowsClient &&
+              defaultTargetPlatform == TargetPlatform.android &&
+              q != null &&
+              c.updatedAt != null) ...[
+            TrafficLedgerChart(controller: c),
+            const SizedBox(height: 16),
+          ],
           if (c.loading)
             const Padding(
               padding: EdgeInsets.only(bottom: 16),

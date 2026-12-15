@@ -36,6 +36,16 @@ public class DozeSurvivalTest {
         assertEquals(1_000, plan.idleDelayMs(700_000, false));
     }
 
+    @Test public void oneHourWindowHasDistinctExactAndFallbackDisplayMargins() {
+        var plan = new NativeRenewal(C, R, W, 1, 16777216, 3600);
+        // 130 s into a one-hour window, the inexact fallback is due;
+        // the exact-alarm policy has not reached its ten-minute margin.
+        assertEquals(3_480_000, plan.renewBeforeMs(false));
+        assertEquals(600_000, plan.renewBeforeMs(true));
+        assertTrue(plan.due(3_470_000, -1, false));
+        assertFalse(plan.due(3_470_000, -1, true));
+    }
+
     @Test public void shortWindowsKeepTheirMarginWhateverTheAlarm() {
         var ninety = new NativeRenewal(C, R, W, 1, 1048576, 90);
         assertEquals(55_000, ninety.renewBeforeMs(true));

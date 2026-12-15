@@ -38,11 +38,36 @@ final class NetworkCallbacks {
     }
 
     final PhysicalNetwork physical;
+    /** Latest Android callback candidate; never treated as physical before its capabilities. */
+    private String reportedId;
     private String defaultId;
     /** Elapsed time the armed loss timer fires, or {@link #NONE}. */
     private long lossTimerDueAt = NONE;
 
     NetworkCallbacks(PhysicalNetwork physical) { this.physical = physical; }
+
+    void reportedAvailable(String id) { reportedId = id; }
+
+    /**
+     * An app's default callback can report its own VPN. Ignore virtual/unknown paths and late
+     * capabilities of an old callback candidate. Only a selected physical path can replace
+     * the previous physical one.
+     */
+    Outcome reportedCapabilities(String id, boolean nonVpn, boolean internet, boolean captive,
+            boolean validated) {
+        if (!id.equals(reportedId) || !nonVpn) return new Outcome();
+        return id.equals(defaultId) ? capabilities(id, internet, captive, validated)
+                : available(id, internet, captive, validated);
+    }
+
+    Outcome reportedLost(String id, long now) {
+        if (id.equals(reportedId)) reportedId = null;
+        return lost(id, now);
+    }
+
+    Outcome reportedLinkAddresses(String id, java.util.Set<String> addresses) {
+        return id.equals(reportedId) ? linkAddresses(id, addresses) : new Outcome();
+    }
 
     /** {@code onAvailable}: a default network appeared (capabilities may be unknown yet). */
     Outcome available(String id, boolean internet, boolean captive, boolean validated) {
@@ -68,6 +93,7 @@ final class NetworkCallbacks {
     /** {@code onCapabilitiesChanged} of a network. */
     Outcome capabilities(String id, boolean internet, boolean captive, boolean validated) {
         Outcome out = new Outcome();
+        boolean wasUsable = physical.usable();
         boolean portalBefore = physical.captivePortalBlocking();
         boolean becameUsable = physical.capabilities(id, internet, captive, validated);
         boolean portalNow = physical.captivePortalBlocking();
@@ -78,7 +104,9 @@ final class NetworkCallbacks {
             return out;
         }
         if (!becameUsable) {
-            out.publishState = portalBefore && !portalNow; // the portal hint goes away
+            // Some callbacks keep the same Network and only remove INTERNET. Do not leave a
+            // stale connected state until another poll, or schedule a recovery with no path.
+            out.publishState = (wasUsable && !physical.usable()) || (portalBefore && !portalNow);
             return out;
         }
         out.log = "network_usable";

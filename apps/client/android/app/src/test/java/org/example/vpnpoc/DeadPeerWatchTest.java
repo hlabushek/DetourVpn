@@ -74,6 +74,67 @@ public class DeadPeerWatchTest {
         assertEquals(DeadPeerWatch.STEP_RESTARTED, w.step());
     }
 
+    // ADR-206: the watch holds path-specific evidence even while the active probe is off.
+    @Test public void oldInboundCannotVerifyTheReplacementPath() {
+        var w = new DeadPeerWatch(false, false);
+        w.tick(0, 100, 150, FRESH, OLD_WINDOW, true);
+        w.tick(1_000, 120, 170, FRESH, OLD_WINDOW, true);
+        assertTrue(w.flowing(1_000));
+
+        w.networkChanged();
+        assertEquals("core_running", ConnectionSupervisor.evidence(true, 10, false, w.flowing(2_000)));
+        // A cumulative counter includes bytes from before the change. It is not a delta yet.
+        w.tick(3_000, 1_000, 25_000, FRESH, OLD_WINDOW, true);
+        assertFalse(w.flowing(3_000));
+        assertFalse(w.stalled(3_000 + DataPathWatch.FLOW_MS));
+        w.tick(4_000 + DataPathWatch.FLOW_MS, 1_001, 25_001, FRESH, OLD_WINDOW, true);
+        assertTrue(w.flowing(4_000 + DataPathWatch.FLOW_MS));
+    }
+
+    @Test public void oldStallCannotOverrideAFreshHandshakeOnTheNewPath() {
+        var w = new DeadPeerWatch(false, false);
+        silentTick(w, 0);
+        silentTick(w, DataPathWatch.FLOW_MS);
+        assertTrue(w.stalled(DataPathWatch.FLOW_MS));
+
+        w.networkChanged();
+        var facts = new ConnectionState.Facts();
+        facts.tunnelUp = facts.networkUsable = true;
+        facts.networkChangeAgeMs = 3_000;
+        facts.handshakeAgeSeconds = 1;
+        facts.dataStalled = w.stalled(DataPathWatch.FLOW_MS + 3_000);
+        assertEquals("connected:verified", ConnectionState.of(facts).toString());
+
+        long start = DataPathWatch.FLOW_MS + 5_000;
+        silentTick(w, start);
+        assertFalse(w.suspect(start, FRESH, OLD_WINDOW));
+        silentTick(w, start + DataPathWatch.SUSPECT_MS);
+        assertTrue(w.suspect(start + DataPathWatch.SUSPECT_MS, FRESH, OLD_WINDOW));
+        assertFalse(w.stalled(start + DataPathWatch.FLOW_MS - 1));
+        silentTick(w, start + DataPathWatch.FLOW_MS);
+        facts.dataStalled = w.stalled(start + DataPathWatch.FLOW_MS);
+        assertEquals("recovering:data_stalled", ConnectionState.of(facts).toString());
+    }
+
+    @Test public void repeatedPhysicalCallbacksDoNotHideAContinuousStall() {
+        var callbacks = new NetworkCallbacks(new PhysicalNetwork());
+        var w = new DeadPeerWatch(false, false);
+        callbacks.reportedAvailable("wifi");
+        callbacks.reportedCapabilities("wifi", true, true, false, true);
+        var original = java.util.Set.of("first");
+        callbacks.reportedLinkAddresses("wifi", original);
+        for (long now = 0; now <= DataPathWatch.FLOW_MS; now += 15_000) {
+            callbacks.reportedAvailable("wifi");
+            assertFalse(callbacks.reportedCapabilities("wifi", true, true, false, true).pathChanged);
+            assertFalse(callbacks.reportedLinkAddresses("wifi", original).pathChanged);
+            silentTick(w, now);
+        }
+        assertTrue(w.stalled(DataPathWatch.FLOW_MS));
+        assertTrue(callbacks.reportedLinkAddresses("wifi", java.util.Set.of("second")).pathChanged);
+        w.networkChanged();
+        assertFalse(w.stalled(DataPathWatch.FLOW_MS));
+    }
+
     // --- 5.2: when a probe runs ---
 
     @Test public void withoutAProbeUrlNothingIsProbedAndTheWatchdogKeepsStalls() {
@@ -227,5 +288,47 @@ public class DeadPeerWatchTest {
         w.reset();
         assertEquals(DeadPeerWatch.STEP_NONE, w.step());
         assertFalse(w.probeInFlight());
+    }
+
+    @Test public void offlineTimeoutCannotEscalateOrCarryFailuresAcrossTheOutage() {
+        var w = new DeadPeerWatch(true, true);
+        long first = untilProbe(w, 0);
+        assertEquals(NONE, w.probeResult(first + 1_000, w.probeId(), FAIL));
+        long second = untilProbe(w, first + 1_000);
+        long id = w.probeId();
+        long lost = second + DeadPeerWatch.LOST_RESULT_MS;
+        assertEquals(NONE, w.tick(lost, 500, outbound + 500, FRESH, OLD_WINDOW, false));
+        assertFalse(w.probeInFlight());
+        assertEquals(NONE, w.probeResult(lost + 1, id, FAIL));
+        assertEquals(DeadPeerWatch.STEP_NONE, w.step());
+        assertFalse(w.stalled(lost));
+        assertEquals(PROBE, w.tick(lost + 2, 0, 0, -1, OLD_WINDOW, true));
+        assertEquals(NONE, w.probeResult(lost + 3, w.probeId(), FAIL));
+    }
+
+    @Test public void aPassedProbeOnlyProtectsTheSamePathInTheSameWindow() {
+        for (boolean changed : new boolean[] {false, true}) {
+            var w = new DeadPeerWatch(true, false);
+            long first = untilProbe(w, 0);
+            assertEquals(NONE, w.probeResult(first + 1_000, w.probeId(), PASS));
+            assertEquals(NONE, w.tick(first + 2_000, 0, 0, -1, OLD_WINDOW, true));
+            if (changed) w.networkChanged(); else w.windowStarted();
+            assertEquals(PROBE, w.tick(first + 3_000, 0, 0, -1, OLD_WINDOW, true));
+        }
+    }
+
+    @Test public void delayedCallbackCannotEscalateAfterSameNetworkReturns() {
+        var w = new DeadPeerWatch(true, true);
+        long first = untilProbe(w, 0);
+        assertEquals(NONE, w.probeResult(first + 1_000, w.probeId(), FAIL));
+        long second = untilProbe(w, first + 1_000);
+        long id = w.probeId();
+        assertTrue(w.acceptsProbe(id));
+        w.pathInterrupted(); // The same Network temporarily lost INTERNET between watch ticks.
+        assertFalse(w.acceptsProbe(id));
+        assertEquals(NONE, w.probeResult(second + 1, id, FAIL));
+        assertEquals(DeadPeerWatch.STEP_NONE, w.step());
+        assertEquals(PROBE, w.tick(second + 2, 0, 0, -1, OLD_WINDOW, true));
+        assertEquals(NONE, w.probeResult(second + 3, w.probeId(), FAIL));
     }
 }

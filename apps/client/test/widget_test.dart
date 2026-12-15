@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vpn_client/connection.dart';
 import 'package:vpn_client/main.dart';
 import 'package:vpn_client/ui/glass_nav.dart';
+import 'package:vpn_client/ui/soft_orbit_entrance.dart';
 import 'package:vpn_client/connection_screen.dart'
     show ProfileScreen, SettingsScreen;
 import 'package:vpn_client/orbit_theme.dart';
@@ -165,6 +166,37 @@ void main() {
       expect(store.session!['refresh_token'], 'TEST ONLY');
       expect(find.byType(LoginScreen), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
+    'cold launch art is independent of session restore and code entry',
+    (tester) async {
+      final store = _WidgetSessionStore();
+      await tester.pumpWidget(
+        VpnApp(
+          api: ShellApi(store: store),
+          native: FakeNative(),
+        ),
+      );
+      final intro = find.byType(SoftOrbitEntrance);
+      expect(intro, findsOneWidget);
+      expect(
+        store.reads,
+        1,
+        reason: 'restore starts without waiting for motion',
+      );
+      await tester.pumpAndSettle();
+      expect(intro, findsNothing);
+      final consent = find.byKey(const Key('consent-check'));
+      await tester.ensureVisible(consent);
+      await tester.tap(consent);
+      await tester.pumpAndSettle();
+      final open = find.text('Войти через Telegram');
+      await tester.ensureVisible(open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('telegram-code-field')), findsOneWidget);
+      expect(intro, findsNothing);
     },
   );
   testWidgets('missing API produces explicit setup screen', (tester) async {

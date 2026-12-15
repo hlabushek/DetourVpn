@@ -40,6 +40,9 @@ enum HomeState {
   /// held «Отключить VPN» stops it; with nothing held «Подключить сейчас» connects at once.
   recovering,
 
+  /// ADR-232: offline, waiting to replace the old connection. Stop cancels the retry.
+  recoveryWait,
+
   /// A disconnect is running. No action: a second tap would be ignored by the controller.
   disconnecting,
 
@@ -65,7 +68,7 @@ class HomeView {
     HomeState.disconnected => 'Отключено',
     HomeState.connecting => 'Подключение',
     HomeState.connected => 'Подключено',
-    HomeState.recovering => 'Восстановление связи',
+    HomeState.recovering || HomeState.recoveryWait => 'Восстановление связи',
     HomeState.disconnecting => 'Отключение',
     HomeState.closing => 'Закрытие подключения',
     HomeState.stopNeeded => 'Требуется действие',
@@ -81,7 +84,10 @@ class HomeView {
     PrimaryAction.signIn => 'Войти снова',
     PrimaryAction.openTraffic => 'Открыть трафик',
     PrimaryAction.cancel => 'Отменить подключение',
-    PrimaryAction.disconnect => 'Отключить VPN',
+    PrimaryAction.disconnect =>
+      state == HomeState.recoveryWait
+          ? 'Отменить восстановление'
+          : 'Отключить VPN',
     PrimaryAction.retryRevoke => 'Повторить закрытие',
     PrimaryAction.none =>
       state == HomeState.disconnecting
@@ -93,6 +99,7 @@ class HomeView {
   OrbitState orbit({required bool hasError}) => switch (state) {
     HomeState.connecting ||
     HomeState.recovering ||
+    HomeState.recoveryWait ||
     HomeState.disconnecting => OrbitState.connecting,
     HomeState.connected => OrbitState.connected,
     HomeState.failed || HomeState.stopNeeded => OrbitState.error,
@@ -122,6 +129,8 @@ HomeView resolveHomeView({
   required bool hasLease,
   required bool remotePending,
   required bool canRetryClose,
+  bool recoveringAfterDrop = false,
+  bool checkingClose = false,
   String? error,
 }) {
   if (disconnecting) {
@@ -131,6 +140,13 @@ HomeView resolveHomeView({
     return phase == ConnectionPhase.reconnecting
         ? const HomeView(HomeState.recovering, PrimaryAction.disconnect)
         : const HomeView(HomeState.connecting, PrimaryAction.cancel);
+  }
+  // A stale hold or old error never proves that the local tunnel is off.
+  if (error == 'native_disconnect_failed' || checkingClose) {
+    return const HomeView(HomeState.stopNeeded, PrimaryAction.disconnect);
+  }
+  if (recoveringAfterDrop) {
+    return const HomeView(HomeState.recoveryWait, PrimaryAction.disconnect);
   }
   switch (phase) {
     case ConnectionPhase.connected:
@@ -154,7 +170,7 @@ HomeView resolveHomeView({
           canRetryClose ? PrimaryAction.retryRevoke : PrimaryAction.none,
         );
       }
-      if (hasLease || error == 'native_disconnect_failed') {
+      if (hasLease) {
         return const HomeView(HomeState.stopNeeded, PrimaryAction.disconnect);
       }
       final state = phase == ConnectionPhase.failed

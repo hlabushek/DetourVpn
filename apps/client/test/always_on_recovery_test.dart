@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vpn_client/always_on_recovery.dart';
@@ -5,6 +7,9 @@ import 'package:vpn_client/api.dart';
 import 'package:vpn_client/connection.dart';
 import 'package:vpn_client/native_tunnel.dart';
 import 'package:vpn_client/session_store.dart';
+import 'package:vpn_client/window_connection.dart';
+
+import 'window_connection_test.dart' show WindowsApi;
 
 const _origin = 'https://api.example.test';
 const _node = '11111111-1111-4111-8111-111111111111';
@@ -102,6 +107,23 @@ class _RecoveryApi extends Api {
   }
 }
 
+// TEST ONLY. Saved-node catalogue plus the existing v3 lease fixture.
+class _ReadyApi extends _RecoveryApi {
+  _ReadyApi() : super(availableNode: true);
+  final leases = WindowsApi()
+    ..grantBudget = WindowConnectionController.budgetBytes
+    ..grantSeconds = WindowConnectionController.defaultWindowSeconds;
+
+  @override
+  Future<Map<String, dynamic>> call(
+    String method,
+    String path, [
+    Map<String, dynamic>? body,
+  ]) => path.contains('/nodes?')
+      ? super.call(method, path, body)
+      : leases.call(method, path, body);
+}
+
 class _RecoveryNative implements WindowNative {
   _RecoveryNative({this.allowed = true, List<String>? timeline})
     : timeline = timeline ?? [];
@@ -197,6 +219,103 @@ void main() {
     createApi: (origin, store) => api,
   );
 
+  test(
+    'ADR-223: a refreshed headless owner reaches a single window and settles Stop',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final api = _ReadyApi();
+      final native = PlatformTunnel();
+      final ready = Completer<void>();
+      final timers = <Timer>[];
+      addTearDown(() {
+        for (final timer in timers) {
+          timer.cancel();
+        }
+        channel.setMethodCallHandler(null);
+        api.close();
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        platformCalls.add(call.method);
+        return switch (call.method) {
+          'sessionRead' => await _MemorySessionStore().read(),
+          'nodeRead' => _node,
+          'permission' || 'startNativeRenewal' => true,
+          'publicKey' => 'test-only-public-key',
+          'prove' => 'TEST ONLY proof',
+          'snapshot' => {
+            'up': false,
+            'network': true,
+            'handshakeAge': -1,
+            'remainingMs': 0,
+            'reason': '',
+            'restoreActive': false,
+          },
+          'connectWindow' || 'disconnect' => null,
+          'bootstrapComplete' => ready.complete(),
+          'bootstrapFailed' => ready.completeError(
+            StateError(
+              'bootstrap rejected: ${call.arguments} after $platformCalls',
+            ),
+          ),
+          _ => throw MissingPluginException(
+            'unexpected recovery channel method',
+          ),
+        };
+      });
+      // The production owner waits for service destruction. Cancel its poll timer
+      // here after exercising its private stop callback, as destroying the engine would.
+      runZoned(
+        () {
+          unawaited(
+            runAlwaysOnRecoveryWithDependencies(
+              store: PlatformSessionStore(),
+              native: native,
+              expectedOrigin: _origin,
+              readSelectedNode: native.readSelectedNode,
+              createApi: (origin, store) => api,
+            ),
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createPeriodicTimer: (self, parent, zone, period, f) {
+            final timer = parent.createPeriodicTimer(zone, period, f);
+            timers.add(timer);
+            return timer;
+          },
+        ),
+      );
+      await ready.future.timeout(const Duration(seconds: 3));
+      expect(
+        platformCalls,
+        containsAllInOrder([
+          'sessionRead',
+          'nodeRead',
+          'permission',
+          'publicKey',
+          'snapshot',
+          'disconnect',
+          'prove',
+          'connectWindow',
+          'bootstrapComplete',
+        ]),
+      );
+      expect(api.leases.creates, 1);
+      final response = Completer<ByteData?>();
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(const MethodCall('userStop')),
+        response.complete,
+      );
+      expect(channel.codec.decodeEnvelope((await response.future)!), true);
+      expect(api.leases.deletes, 1);
+      expect(
+        platformCalls.where((method) => method == 'connectWindow'),
+        hasLength(1),
+      );
+    },
+  );
+
   test('ADR-125: a failed restore tells native why', () async {
     final args = <Object?>[];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -214,6 +333,27 @@ void main() {
       {'code': 'session_missing'},
     ]);
   });
+
+  test(
+    'ADR-219: mismatched release origin never sends a refresh or requests a lease',
+    () async {
+      final native = _RecoveryNative();
+      var contacted = false;
+      await runAlwaysOnRecoveryWithDependencies(
+        store: _MemorySessionStore(),
+        native: native,
+        expectedOrigin: 'https://other.example.test',
+        readSelectedNode: () async => _node,
+        createApi: (origin, store) {
+          contacted = true;
+          return _RecoveryApi(availableNode: true);
+        },
+      );
+      expect(contacted, isFalse);
+      expect(native.windowStarts, 0);
+      expect(platformCalls, ['bootstrapFailed']);
+    },
+  );
 
   test(
     'missing encrypted session keeps the tunnel down and rejects recovery',

@@ -16,7 +16,7 @@ val preparedReceipt = groovy.json.JsonSlurper().parse(prepared.resolve("PREPARED
 // Keep this fingerprint in sync with apps/android/patches/go-only.patch.
 // Build snapshots intentionally omit patch files, so the reviewed hash is pinned here.
 // ADR-149: GoBackend reports every service instance (serviceCreated); needs a fresh prepared tree.
-val expectedPatchHash = "d84f22bb296bfb7ab287b222e7e1b60c639eab011d6482dde31c214eb1ac326c"
+val expectedPatchHash = "d387e9f4623698f9e9a8b3565427d3db2e15b1cf3ac2259639ca2d620e9933d2"
 check(preparedReceipt["patch_sha256"] == expectedPatchHash) {
     "Prepared GoBackend SDK patch hash is stale; prepare a fresh SDK tree matching apps/android/patches/go-only.patch and pass -PawgPreparedDir=<path>"
 }

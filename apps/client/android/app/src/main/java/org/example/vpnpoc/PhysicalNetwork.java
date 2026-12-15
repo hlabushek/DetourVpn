@@ -5,11 +5,11 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * ADR-127: pure view of the app's default physical network (the app's own UID is outside the VPN,
- * so its default network is the one that carries the encrypted transport). No Android types, so
+ * ADR-127/202: pure view of the selected physical transport, never the application's VPN.
+ * The callback adapter checks the network's capabilities before selection. No Android types, so
  * the decisions are unit-tested on the JVM. Touched only on the application worker thread.
  *
- * <p>"Usable" means a default network with INTERNET that is not behind a captive portal. Android's
+ * <p>"Usable" means a default network with INTERNET that is not blocked by a captive portal. Android's
  * VALIDATED flag is kept separately as stronger evidence: some networks never validate (the
  * system's connectivity check is blocked) yet carry the tunnel fine, and requiring it left the
  * tunnel without any recovery on such networks.
@@ -36,7 +36,7 @@ final class PhysicalNetwork {
 
     long generation() { return generation; }
 
-    boolean usable() { return !lost && id != null && internet && !captivePortal; }
+    boolean usable() { return !lost && id != null && internet && !captivePortalBlocking(); }
 
     boolean validated() { return usable() && validated; }
 

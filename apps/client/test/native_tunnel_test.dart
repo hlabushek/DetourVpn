@@ -42,6 +42,59 @@ void main() {
     },
   );
 
+  test('a rounded handshake must not confirm a changed path', () async {
+    Object? precise;
+    var includePrecise = true;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => {
+        'up': true,
+        'network': true,
+        'handshakeAge': 0,
+        if (includePrecise) 'handshakeAgeMs': precise,
+        'networkChangeAgeMs': 500,
+        'remainingMs': 10000,
+        'reason': '',
+      },
+    );
+    final tunnel = PlatformTunnel();
+    for (final age in [501, 500, -1, null, '1']) {
+      precise = age;
+      expect((await tunnel.snapshot()).confirmed, isFalse, reason: '$age');
+    }
+    precise = 499;
+    expect((await tunnel.snapshot()).confirmed, isTrue);
+    includePrecise = false;
+    expect(
+      (await tunnel.snapshot()).confirmed,
+      isTrue,
+    ); // Older platform contract.
+  });
+
+  test('snapshot renewal margin is optional and bounded', () async {
+    Object? margin;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => {
+        'up': true,
+        'network': true,
+        'handshakeAge': 1,
+        'remainingMs': 3470000,
+        'reason': '',
+        'nativeRenewal': true,
+        if (margin != null) 'nativeRenewLeadMs': margin,
+      },
+    );
+    final tunnel = PlatformTunnel();
+    expect((await tunnel.snapshot()).nativeRenewLeadMs, isNull);
+    for (final m in [0, -1, 3600001, '600000', 600000.5]) {
+      margin = m;
+      expect((await tunnel.snapshot()).nativeRenewLeadMs, isNull);
+    }
+    margin = 600000;
+    expect((await tunnel.snapshot()).nativeRenewLeadMs, 600000);
+  });
+
   test(
     'ADR-195: fallback API hosts go with every connect only when configured',
     () async {

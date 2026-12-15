@@ -120,6 +120,7 @@ const _reportableStages = <String>{
   'native_watchdog_restart',
   'native_renewal',
   'native_restore',
+  'native_restore_api',
 };
 
 /// Coarse context categories; values only, never a raw number, address or identifier.
@@ -172,11 +173,14 @@ const diagnosticHints = <String, String>{
       'Вероятно, закончился доступный трафик или лимит. '
       'Что сделать: проверьте остаток на главном экране.',
   'renewal_failed':
-      'Вероятно, окно не удалось продлить вовремя (телефон мог спать). '
-      'Что сделать: подключитесь заново и напишите, как долго телефон был без работы.',
+      'Окно не удалось продлить. Причина зависит от кода и этапа выше. '
+      'Что сделать: подключитесь заново; если повторится, запишите время сбоя.',
   'tunnel_dropped':
-      'Вероятно, Android остановил туннель или перезапуск не удался. '
-      'Что сделать: подключитесь заново; если повторяется, отключите экономию батареи для приложения.',
+      'Туннель перестал работать. Отчёт не показывает, кто его остановил. '
+      'Что сделать: подключитесь заново; если повторится, запишите время сбоя.',
+  'watchdog_restart':
+      'Автовосстановление не подтвердило работу туннеля. Причина не установлена. '
+      'Что сделать: подключитесь заново; если повторится, запишите время сбоя.',
   'window_ended':
       'Вероятно, окно подключения закончилось. '
       'Что сделать: подключитесь заново.',
@@ -244,22 +248,24 @@ const _endedCodes = <String>{
 String diagnosticHintKey(String code, String stage) {
   if (_permissionCodes.contains(code)) return 'vpn_permission';
   if (_loginCodes.contains(code)) return 'login_needed';
+  // A concrete error is more useful than the step during which it happened.
+  if (_networkCodes.contains(code)) return 'network_lost';
+  if (_busyCodes.contains(code)) return 'server_busy';
+  if (_quotaCodes.contains(code)) return 'quota_out';
+  if (_endedCodes.contains(code)) return 'window_ended';
   if (_renewalCodes.contains(code) ||
       stage == 'window_renewal' ||
       stage == 'window_advance' ||
       stage == 'native_renewal') {
     return 'renewal_failed';
   }
-  if (_networkCodes.contains(code)) return 'network_lost';
-  if (_busyCodes.contains(code)) return 'server_busy';
-  if (_quotaCodes.contains(code)) return 'quota_out';
+  if (stage == 'native_watchdog_restart') return 'watchdog_restart';
   if (_tunnelCodes.contains(code) ||
       stage == 'tunnel_restart' ||
-      stage == 'native_watchdog_restart' ||
       stage == 'native_restore') {
     return 'tunnel_dropped';
   }
-  if (_endedCodes.contains(code) || stage == 'native_deadline') {
+  if (stage == 'native_deadline') {
     return 'window_ended';
   }
   return 'general';

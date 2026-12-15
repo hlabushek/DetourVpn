@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -48,7 +49,8 @@ typedef ProtectedSocketFactory =
     );
 
 /// Uses an authenticated loopback relay only for the configured API origin.
-/// TLS remains in Dart HttpClient, which verifies the API certificate normally.
+/// With a DIRECT connectionFactory, HttpClient uses exactly the supplied socket.
+/// The relay is opaque TCP: finish verified TLS here before HttpClient sees it.
 ProtectedSocketFactory protectedApiSocketFactory(
   Uri apiOrigin,
   ProtectedRelayProvider relayProvider,
@@ -77,21 +79,41 @@ ProtectedSocketFactory protectedApiSocketFactory(
       throw const SocketException('Protected relay unavailable');
     }
 
-    Socket? socket;
+    final socket = await Socket.connect(
+      InternetAddress.loopbackIPv4,
+      endpoint.port,
+      timeout: const Duration(seconds: 5),
+    );
     try {
-      socket = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        endpoint.port,
-        timeout: const Duration(seconds: 5),
-      );
       socket.add(ascii.encode('DETOUR-RELAY/1 ${endpoint.token}\r\n'));
       await socket.flush();
-      return ConnectionTask.fromSocket<Socket>(
-        Future<Socket>.value(socket),
-        socket.destroy,
+      final result = Completer<Socket>();
+      SecureSocket? upgraded;
+      void fail() {
+        upgraded?.destroy();
+        socket.destroy();
+        if (!result.isCompleted) {
+          result.completeError(
+            const SocketException('Protected TLS unavailable'),
+          );
+        }
+      }
+
+      // The loopback peer is not the TLS identity. Use the pinned origin for
+      // both SNI and the default platform trust/hostname checks. No fallback.
+      unawaited(
+        SecureSocket.secure(socket, host: apiOrigin.host).then<void>((secure) {
+          if (result.isCompleted) {
+            secure.destroy(); // cancelled or timed out during the handshake
+          } else {
+            upgraded = secure;
+            result.complete(secure);
+          }
+        }, onError: (Object _) => fail()),
       );
+      return ConnectionTask.fromSocket<Socket>(result.future, fail);
     } catch (_) {
-      socket?.destroy();
+      socket.destroy();
       rethrow;
     }
   };

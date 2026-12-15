@@ -91,11 +91,16 @@ final class DeadPeerWatch {
     /** The id of the probe last asked for (pass it back to {@link #probeResult}). */
     long probeId() { return probeId; }
 
-    /** A new window's tunnel is about to start: forget its data-path evidence, keep the ladder. */
-    void windowStarted() {
+    /** A new window or an interruption invalidates path evidence but not the escalation budget. */
+    void pathInterrupted() {
         dataPath.reset();
         dropProbe();
+        lastPassAt = NEVER;
     }
+
+    void windowStarted() { pathInterrupted(); }
+
+    boolean acceptsProbe(long id) { return inFlight && id == probeId; }
 
     /** The user disconnected, or the path changed: start over (ladder included). */
     void reset() {
@@ -110,10 +115,8 @@ final class DeadPeerWatch {
 
     /** ADR-146: a new network path; earlier probe failures say nothing about it. */
     void networkChanged() {
-        dropProbe();
-        step = STEP_NONE;
-        lastEscalationAt = NEVER;
-        unavailableUntil = NEVER;
+        // Neither the old RX counters nor a successful probe verify this new path.
+        reset();
     }
 
     private void dropProbe() {
@@ -156,13 +159,17 @@ final class DeadPeerWatch {
      */
     Action tick(long now, long received, long transfer, long handshakeAgeMs, long windowAgeMs,
             boolean networkUsable) {
+        // Check before timeout processing: a lost result while offline is not a failed probe.
+        if (!networkUsable) {
+            pathInterrupted();
+            return Action.NONE;
+        }
         dataPath.observe(received, transfer, now);
         if (!probeEnabled) return Action.NONE;
         if (inFlight) {
             if (now - probeStartedAt < LOST_RESULT_MS) return Action.NONE;
             return probeResult(now, probeId, ProbeResult.FAIL); // the result never came
         }
-        if (!networkUsable) return Action.NONE;
         if (!suspect(now, handshakeAgeMs, windowAgeMs)) return Action.NONE;
         if (now - lastPassAt < PASS_HOLD_MS) return Action.NONE;
         if (now < unavailableUntil) return Action.NONE;
@@ -182,7 +189,7 @@ final class DeadPeerWatch {
      * ignored.
      */
     Action probeResult(long now, long id, ProbeResult result) {
-        if (!inFlight || id != probeId) return Action.NONE;
+        if (!acceptsProbe(id)) return Action.NONE;
         inFlight = false;
         switch (result) {
             case PASS:

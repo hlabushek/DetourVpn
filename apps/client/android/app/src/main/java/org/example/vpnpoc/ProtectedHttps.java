@@ -4,7 +4,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -32,43 +37,62 @@ final class ProtectedHttps {
         Result(int status, String body) { this.status = status; this.body = body; }
     }
 
-    /** One request with {@code Connection: close}; the caller validated host and path. */
+    /** One request with Connection: close. TLS identity remains the original validated host. */
     static Result exchange(ProtectedApiRelay.SocketProtector protector, String host, String method,
-            String path, String renewToken, byte[] body, int timeoutMs) throws IOException {
-        Socket raw = open(protector, host, 443, timeoutMs);
-        SSLSocket tls = null;
-        try {
-            tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+            String path, String renewToken, byte[] body, int timeoutMs, long budgetMs,
+            ScheduledExecutorService watchdog, Lookup lookup) throws IOException, InterruptedException {
+        return withSocket(protector, 443, timeoutMs, budgetMs, watchdog, lookup, raw -> {
+            SSLSocket tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(raw, host, 443, true);
-            tls.setSoTimeout(timeoutMs);
-            tls.startHandshake();
-            if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, tls.getSession()))
-                throw new SSLPeerUnverifiedException("host_mismatch");
-            OutputStream out = tls.getOutputStream();
-            out.write(request(method, host, path, renewToken, body));
-            out.flush();
-            return parse(tls.getInputStream());
-        } finally {
             try {
-                if (tls != null) tls.close(); else raw.close();
-            } catch (IOException ignored) { /* Closing only. */ }
+                tls.setSoTimeout(timeoutMs);
+                tls.startHandshake();
+                if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, tls.getSession()))
+                    throw new SSLPeerUnverifiedException("host_mismatch");
+                OutputStream out = tls.getOutputStream();
+                out.write(request(method, host, path, renewToken, body));
+                out.flush();
+                return parse(tls.getInputStream());
+            } finally {
+                closeSocket(tls); // a close error cannot replace a definitive HTTP result
+            }
+        });
+    }
+
+    interface Lookup { InetAddress resolve(long leftMs) throws IOException, InterruptedException; }
+    interface Exchange { Result run(Socket raw) throws IOException; }
+
+    /** Per-read timeouts alone cannot stop a slow response. Close the protected socket at the
+     * aggregate deadline, including connection, TLS, write, read and close. A bounded resolver
+     * consumes only the time left and returns an address, avoiding a second DNS lookup. */
+    static Result withSocket(ProtectedApiRelay.SocketProtector protector, int port, int timeoutMs,
+            long budgetMs, ScheduledExecutorService watchdog, Lookup lookup, Exchange exchange)
+            throws IOException, InterruptedException {
+        if (budgetMs <= 0) throw new SocketTimeoutException("call_timeout");
+        long started = System.nanoTime();
+        try (Socket raw = new Socket()) {
+            ScheduledFuture<?> deadline = watchdog.schedule(() -> closeSocket(raw),
+                    budgetMs, TimeUnit.MILLISECONDS);
+            try {
+                if (protector == null || !protector.protect(raw))
+                    throw new IOException("socket_protection_failed");
+                long left = budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                if (left <= 0) throw new SocketTimeoutException("call_timeout");
+                InetAddress address = lookup.resolve(left);
+                if (address == null) throw new IOException("dns_empty");
+                left = budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                if (left <= 0) throw new SocketTimeoutException("call_timeout");
+                raw.connect(new InetSocketAddress(address, port), (int) Math.min(timeoutMs, left));
+                raw.setSoTimeout(timeoutMs);
+                return exchange.run(raw);
+            } finally {
+                deadline.cancel(false);
+            }
         }
     }
 
-    /** Protects the plain socket first; a refused protect never connects (fails closed). */
-    static Socket open(ProtectedApiRelay.SocketProtector protector, String host, int port,
-            int timeoutMs) throws IOException {
-        Socket raw = new Socket();
-        try {
-            if (protector == null || !protector.protect(raw))
-                throw new IOException("socket_protection_failed");
-            raw.connect(new InetSocketAddress(host, port), timeoutMs);
-            raw.setSoTimeout(timeoutMs);
-            return raw;
-        } catch (IOException | RuntimeException failure) {
-            try { raw.close(); } catch (IOException ignored) { /* Closing only. */ }
-            throw failure;
-        }
+    private static void closeSocket(Socket socket) {
+        try { socket.close(); } catch (IOException ignored) { /* Best effort abort. */ }
     }
 
     static byte[] request(String method, String host, String path, String renewToken, byte[] body) {

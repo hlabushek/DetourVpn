@@ -29,4 +29,18 @@ public class WindowDeadlineTest {
         lease.start("a", "r", 1, 80000, 0);
         assertThrows(IllegalStateException.class, () -> lease.advance("a", "r", 2, 80000, 30000));
     }
+
+    @Test public void aClosingWindowCannotBeAdvancedOrReplacedBeforeCleanup() {
+        var lease = new WindowDeadline();
+        lease.start("a", "r", 1, 80_000, 0);
+        lease.closing = true;
+        assertThrows(IllegalStateException.class, () -> lease.advance("a", "r", 2, 100_000, 30_000));
+        assertThrows(IllegalStateException.class, () -> lease.start("b", "s", 1, 100_000, 30_000));
+        assertEquals(80_000, lease.deadline);
+        assertEquals(1, lease.generation);
+        assertEquals("a", lease.connection);
+        lease.clear();
+        assertFalse(lease.closing);
+        lease.start("b", "s", 1, 100_000, 30_000);
+    }
 }

@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove"/>
+    <application android:label="DetourVPN · beta.48 тест" tools:replace="android:label">
+        <service android:name="org.amnezia.awg.backend.GoBackend$VpnService" tools:node="remove"/>
+        <service android:name="org.example.vpnpoc.VpnTileService" tools:node="remove"/>
+        <receiver android:name="org.example.vpnpoc.BootReceiver" tools:node="remove"/>
+        <receiver android:name="org.example.vpnpoc.DetourWidgets$Orbit" tools:node="remove"/>
+        <receiver android:name="org.example.vpnpoc.DetourWidgets$Route" tools:node="remove"/>
+        <activity android:name="org.example.vpnpoc.WidgetActionActivity" tools:node="remove"/>
+        <provider android:name="org.example.vpnpoc.UpdateApkProvider" tools:node="remove"/>
+        <service android:name="org.example.vpnpoc.LibboxVpnService"
+            android:exported="false" android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false"/>
+        </service>
+    </application>
+</manifest>

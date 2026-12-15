@@ -1,0 +1,35 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_card" android:layout_width="match_parent"
+    android:layout_height="match_parent" android:background="@drawable/widget_route_surface">
+    <ImageView android:layout_width="166dp" android:layout_height="match_parent"
+        android:layout_gravity="end|center_vertical" android:scaleType="fitCenter"
+        android:importantForAccessibility="no" android:src="@drawable/widget_arc" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent"
+        android:orientation="horizontal" android:gravity="center_vertical"
+        android:paddingLeft="16dp" android:paddingRight="8dp">
+        <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:text="@string/widget_brand"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:drawableStart="@drawable/ic_quick_vpn" android:drawablePadding="6dp"
+                android:gravity="center_vertical" android:textColor="#D0ADFF"
+                android:textSize="12sp" android:fontFamily="sans-serif-medium" android:maxLines="1" />
+            <TextView android:id="@+id/widget_status"
+                android:layout_width="match_parent" android:layout_height="30dp"
+                android:layout_marginTop="6dp" android:gravity="center_vertical"
+                android:text="@string/widget_status" android:textColor="#F5EFFF"
+                android:textSize="20sp" android:autoSizeTextType="uniform"
+                android:autoSizeMinTextSize="13sp" android:autoSizeMaxTextSize="22sp"
+                android:fontFamily="sans-serif-medium" android:maxLines="1" android:ellipsize="end" />
+            <TextView android:id="@+id/widget_location"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="3dp" android:text="@string/widget_open"
+                android:textColor="#C4B7D9" android:textSize="13sp"
+                android:maxLines="2" android:ellipsize="end" />
+        </LinearLayout>
+        <ImageView android:id="@+id/widget_power"
+            android:layout_width="88dp" android:layout_height="match_parent"
+            android:contentDescription="@string/widget_connect" android:scaleType="fitCenter"
+            android:src="@drawable/widget_power_off" />
+    </LinearLayout>
+</FrameLayout>

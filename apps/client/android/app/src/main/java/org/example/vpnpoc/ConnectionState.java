@@ -56,6 +56,7 @@ final class ConnectionState {
     static final class Facts {
         boolean desired;
         boolean tunnelUp;
+        boolean stopUnconfirmed;
         boolean networkUsable;
         /**
          * ADR-146: the network was lost less than {@link PhysicalNetwork#LOSS_CONFIRM_MS} ago. A
@@ -64,6 +65,8 @@ final class ConnectionState {
         boolean networkLossPending;
         /** Seconds since the last handshake, or -1 if none in this window. */
         long handshakeAgeSeconds = -1;
+        /** Optional precise sample for path ordering; a truncated age may predate the change. */
+        long handshakeAgeMs = -1;
         /** Milliseconds since the default network changed, or -1 if it never changed. */
         long networkChangeAgeMs = -1;
         /**
@@ -98,6 +101,7 @@ final class ConnectionState {
     }
 
     static ConnectionState of(Facts f) {
+        if (f.stopUnconfirmed) return new ConnectionState(Kind.RECOVERING, "native_disconnect_failed");
         if (f.tunnelUp) return whileUp(f);
         if (f.desired) {
             if (f.restoring) return new ConnectionState(Kind.RECOVERING, "restoring");
@@ -123,8 +127,9 @@ final class ConnectionState {
         if (f.restartPending) return new ConnectionState(Kind.RECOVERING, "network_changed");
         if (f.dataStalled) return new ConnectionState(Kind.RECOVERING, "data_stalled");
         boolean changed = f.networkChangeAgeMs >= 0;
+        long ageMs = f.handshakeAgeMs >= 0 ? f.handshakeAgeMs : f.handshakeAgeSeconds * 1000;
         boolean afterChange = f.handshakeAgeSeconds >= 0
-                && (!changed || f.handshakeAgeSeconds * 1000 < f.networkChangeAgeMs);
+                && (!changed || ageMs < f.networkChangeAgeMs);
         boolean fresh = afterChange && f.handshakeAgeSeconds <= HANDSHAKE_FRESH_SECONDS;
         boolean recentChange = changed && f.networkChangeAgeMs < NETWORK_CHANGE_RECENT_MS;
         if (fresh || (f.inboundFlowing && !recentChange))

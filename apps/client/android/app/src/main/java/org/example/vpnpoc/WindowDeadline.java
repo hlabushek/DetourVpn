@@ -8,18 +8,26 @@ final class WindowDeadline {
     String runtime;
     long generation;
     long deadline;
+    /** A local teardown is unresolved. Retain the fence but never extend or reuse it. */
+    boolean closing;
     void start(String id, String epoch, long version, long end, long now) {
-        if (connection != null || version != 1 || end <= now || end - now > MAX_MS)
+        if (closing || connection != null || version != 1 || end <= now || end - now > MAX_MS)
             throw new IllegalStateException();
         connection = id; runtime = epoch; generation = version; deadline = end;
     }
     void advance(String id, String epoch, long version, long end, long now) {
-        if (connection == null || !connection.equals(id) || !runtime.equals(epoch)
+        if (closing || connection == null || !connection.equals(id) || !runtime.equals(epoch)
                 || now >= deadline || end <= now || end - now > MAX_MS)
             throw new IllegalStateException();
         if (version == generation) return;
         if (version != generation + 1 || end <= deadline) throw new IllegalStateException();
         generation = version; deadline = end;
     }
-    void clear() { connection = null; runtime = null; generation = 0; deadline = 0; }
+    void clear() {
+        closing = false;
+        connection = null;
+        runtime = null;
+        generation = 0;
+        deadline = 0;
+    }
 }

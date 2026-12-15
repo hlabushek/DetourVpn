@@ -15,6 +15,9 @@ import 'panel_servers.dart';
 import 'platform_info.dart';
 import 'recovery_budget.dart';
 
+/// ADR-222: proceed means use normal action selection, never an admission grant.
+enum ShortcutClose { proceed, wait, stale }
+
 /// Explicit v3 selection, never falls back to the bounded v2 protocol.
 class WindowConnectionController extends ConnectionController {
   WindowConnectionController(
@@ -154,6 +157,35 @@ class WindowConnectionController extends ConnectionController {
     selectNode(id);
   }
 
+  /// A profile only changes local settings for a future connection.
+  bool get canApplyConnectionProfile =>
+      !busy && !hasLease && !remotePending && !disconnecting;
+
+  Future<void> applyConnectionProfile(
+    String? node,
+    Future<void> Function() save,
+  ) async {
+    if (!canApplyConnectionProfile ||
+        (node != null &&
+            !nodes.any((n) => n.id == node && n.reason == 'available'))) {
+      throw const ClientError('profile_unavailable');
+    }
+    _working = true;
+    _emit();
+    try {
+      await save();
+      _preferredNode = node;
+      selectedNode =
+          node != null &&
+              !nodes.any((n) => n.id == node && n.reason == 'available')
+          ? null
+          : node;
+    } finally {
+      _working = false;
+      _emit();
+    }
+  }
+
   /// A node refresh may still provide a node to connect to.
   bool get _nodeMayAppear =>
       _preferredNode != null || nodes.isEmpty || nodesError != null;
@@ -174,6 +206,7 @@ class WindowConnectionController extends ConnectionController {
   /// connection or reconciles; it only renews when native does not. The foreground re-syncs.
   final bool nativeOwnsBackgroundRecovery;
   bool _foreground = true;
+  int _foregroundEpoch = 0;
 
   /// ADR-144: native's pushed state stream (Android UI only) and the last state native reported
   /// by event or snapshot. Null on Windows and older builds.
@@ -183,6 +216,46 @@ class WindowConnectionController extends ConnectionController {
 
   /// ADR-144: native renews the window itself (last snapshot or event).
   bool _nativeRenewing = false;
+
+  // ADR-232: native may still report the physical interface up after the
+  // window has been fenced for an unacknowledged stop. Do not adopt or
+  // renew it on that basis; leave teardown proof with the native worker.
+  static const _disconnectFailed = 'native_disconnect_failed';
+  bool _teardownBlocked = false;
+  int _teardownEpoch = 0;
+
+  // PlatformTunnel is also used by the headless Android owner. It does not
+  // subscribe to foreground events, so the snapshot preflight matters there too.
+  bool get _checksTeardownFence =>
+      nativeOwnsBackgroundRecovery ||
+      (!isWindowsClient && native is NativeStateSource);
+
+  bool _observeTeardown(NativeSnapshot snapshot) {
+    if (snapshot.reason != _disconnectFailed &&
+        snapshot.stateReason != _disconnectFailed) {
+      return false;
+    }
+    _recordContext(snapshot);
+    _blockTeardown(snapshot.failureStage);
+    return true;
+  }
+
+  void _blockTeardown([String? stage]) {
+    if (!_teardownBlocked && !_closed) ++_version;
+    ++_teardownEpoch;
+    _teardownBlocked = true;
+    _nativeRenewing = false;
+    _renewIntent = null;
+    _deferredRecovery = null;
+    _scheduledRetry = null;
+    _reconnectAfterCleanup = false;
+    _resumeWanted = false;
+    diagnosticStage = stage ?? 'native_disconnect';
+    error = _disconnectFailed;
+    phase = ConnectionPhase.failed;
+    detail = 'Android не подтвердил отключение VPN';
+    startPolling();
+  }
 
   /// ADR-144: polling was paused for the background and resumes in the foreground.
   bool _pollWanted = false;
@@ -248,6 +321,7 @@ class WindowConnectionController extends ConnectionController {
   void appForegroundChanged(bool foreground) {
     if (_foreground == foreground) return;
     _foreground = foreground;
+    _foregroundEpoch++;
     if (!nativeOwnsBackgroundRecovery || _dead) return;
     if (!foreground) {
       // ADR-144: no polling in the background unless this controller still renews the window.
@@ -274,7 +348,8 @@ class WindowConnectionController extends ConnectionController {
   }
 
   /// ADR-144: this controller renews the window (native does not), so it must keep polling.
-  bool get _dartRenews => _id != null && !_nativeRenewing && !_panelUp;
+  bool get _dartRenews =>
+      !_teardownBlocked && _id != null && !_nativeRenewing && !_panelUp;
 
   /// ADR-144: native moved on (stopped, restored or replaced the tunnel) while this controller
   /// was not looking. Drop the local lease view without stopping native or revoking anything;
@@ -286,6 +361,7 @@ class WindowConnectionController extends ConnectionController {
     _config = null;
     _renewIntent = null;
     _deadline = 0;
+    _deadlineGeneration = 0;
     _trafficBaseline = null;
     _lastTraffic = null;
     _renewTrafficAnchor = null;
@@ -302,6 +378,16 @@ class WindowConnectionController extends ConnectionController {
   /// native's tunnel is not the one this controller holds, it re-syncs.
   void _onNativeState(NativeStateEvent event) {
     if (_dead) return;
+    if (event.reason == _disconnectFailed) {
+      _blockTeardown();
+      _emit();
+      return;
+    }
+    if (_teardownBlocked) {
+      // Events are not stop acknowledgements. Query the actual owner before resuming.
+      unawaited(refresh());
+      return;
+    }
     _nativeState = event.state;
     _nativeReason = event.reason;
     _nativeRenewing = event.nativeRenewal;
@@ -332,7 +418,7 @@ class WindowConnectionController extends ConnectionController {
         _hasEstablishedHandshake = true;
         _handshakeSeenNow();
         phase = ConnectionPhase.connected;
-        detail = 'Связь через VPN подтверждена';
+        detail = 'Туннель VPN активен';
       case 'connecting':
         phase = ConnectionPhase.connecting;
         detail = 'Ожидается handshake';
@@ -375,7 +461,9 @@ class WindowConnectionController extends ConnectionController {
     return true;
   }
 
-  static const _transientApiCodes = {
+  // ADR-217: these temporary failures can also interrupt a fresh Android recovery attempt.
+  // Quota/window inconsistencies are deliberately not admission retries.
+  static const _retryableApiCodes = {
     'network_unavailable',
     'api_unavailable',
     'rate_limited',
@@ -389,6 +477,10 @@ class WindowConnectionController extends ConnectionController {
     'window_tunnels_unavailable',
     'window_node_unavailable',
     'agent_unavailable',
+  };
+
+  static const _transientApiCodes = {
+    ..._retryableApiCodes,
     'quota_inconsistent',
     'window_inconsistent',
   };
@@ -408,6 +500,22 @@ class WindowConnectionController extends ConnectionController {
   /// ADR-119: a refresh failure qualified for automatic reconnect while the old connection was
   /// still closing; reconnect once that cleanup finishes.
   bool _reconnectAfterCleanup = false;
+
+  // ADR-232: a pending row can be part of recovery, not an explicit user stop.
+  int? _scheduledRetry;
+  bool get recoveringAfterDrop =>
+      nativeOwnsBackgroundRecovery &&
+      autoReconnectDelay != null &&
+      !busy &&
+      error != 'native_disconnect_failed' &&
+      ((remotePending && (_reconnectAfterCleanup || _resumeWanted)) ||
+          (_scheduledRetry == _version &&
+              phase == ConnectionPhase.failed &&
+              (_autoReconnectCodes.contains(error) ||
+                  error == 'handshake_not_established')));
+
+  bool _closeStateUnknown = false;
+  bool get checkingClose => remotePending && _closeStateUnknown;
 
   /// ADR-119: connect-time activation refusals retried in a row (bounded; quota is reserved).
   static const maxActivationRetries = 3;
@@ -459,6 +567,7 @@ class WindowConnectionController extends ConnectionController {
   /// Advisory text only: no automatic reconnect, because every new window reserves quota.
   final Duration handshakeHintAfter;
   int _connectedAtMs = 0;
+  int? _nativeRenewLeadMs;
   final _clock = Stopwatch()..start();
   Map<String, dynamic>? _createIntent;
   Map<String, dynamic>? _renewIntent;
@@ -468,6 +577,18 @@ class WindowConnectionController extends ConnectionController {
   String? _deviceId;
   String? _config;
   int _deadline = 0;
+  // ADR-205: the native fence may advance before the API view catches up.
+  // Never reuse an earlier grant with a later generation's remaining time.
+  int _deadlineGeneration = 0;
+  bool get _grantCurrent => _grant?['generation'] == _deadlineGeneration;
+
+  /// ADR-215: fence a display hint to the validated active node, never a saved preference.
+  String? get confirmedWidgetConnection =>
+      phase == ConnectionPhase.connected &&
+          _grant?['connection_id'] == _id &&
+          _grant?['node_id'] == selectedNode
+      ? _id
+      : null;
   int _intentAt = 0;
   int? _trafficBaseline;
   int? _lastTraffic;
@@ -538,6 +659,7 @@ class WindowConnectionController extends ConnectionController {
   /// A new OTP session is a new server-side family even when this controller
   /// and the phone's locally held key survive a sign-out/sign-in cycle.
   void onAuthenticatedSessionChanged() {
+    _shortcutStop = null;
     _deviceId = null;
     _synced = false;
     if (error == 'session_device_mismatch') {
@@ -658,12 +780,21 @@ class WindowConnectionController extends ConnectionController {
   /// After a UI restart: adopt the tunnel still running in this process, renewed natively
   /// (ADR-117) or by the restore engine (ADR-121). Otherwise stop native and revoke this device's
   /// old connections before admission. Returns true if a running tunnel was adopted.
-  Future<bool> _reconcile() async {
+  Future<bool> _reconcile({bool Function()? stale}) async {
+    void checkOwner() {
+      if (_teardownBlocked) throw const ClientError(_disconnectFailed);
+      if (stale?.call() == true)
+        throw const ClientError('native_state_unknown');
+    }
+
+    checkOwner();
     _restorePending = false;
     if (_synced) return false;
     // ADR-145 (2.2): a snapshot that fails is "unknown", never "nothing running". Retry it;
     // if it keeps failing, stop here without touching the tunnel and stay unsynced.
-    final live = await _reconcileSnapshot();
+    var live = await _reconcileSnapshot();
+    checkOwner();
+    if (_observeTeardown(live)) throw const ClientError(_disconnectFailed);
     // ADR-142: native's restore engine is still bringing a tunnel up. Never disconnect it;
     // stay unsynced so the next refresh adopts it once it is up (ADR-121 hand-over).
     if (live.restoreActive && !live.up && native is RestoreHandover) {
@@ -690,23 +821,52 @@ class WindowConnectionController extends ConnectionController {
         live.connectionId != null &&
         live.windowGeneration != null;
     if (!adoptable) {
+      checkOwner();
       _resumeWanted = live.desiredConnected;
       diagnosticStage = 'native_disconnect';
-      await _bounded(native.disconnect, kind: _NativeCall.stop);
+      await _stopReconciledTunnel(live);
     }
     diagnosticStage = 'connection_reconcile';
+    checkOwner();
     final result = await api.call('GET', root);
+    checkOwner();
+    if (_checksTeardownFence) {
+      // The service can restore/replace the tunnel while the list request waits.
+      // An old snapshot must never authorize stopping or revoking the new owner.
+      final current = await _reconcileSnapshot();
+      checkOwner();
+      if (_observeTeardown(current)) {
+        throw const ClientError(_disconnectFailed);
+      }
+      if (nativeOwnsBackgroundRecovery &&
+          current.restoreActive &&
+          !current.up) {
+        _restorePending = true;
+        return false;
+      }
+      if (nativeOwnsBackgroundRecovery &&
+          (current.up != adoptable ||
+              (adoptable &&
+                  (current.connectionId != live.connectionId ||
+                      current.windowGeneration != live.windowGeneration ||
+                      current.restoreActive != live.restoreActive ||
+                      current.remainingMs <= 0)))) {
+        throw const ClientError('native_state_unknown');
+      }
+      if (nativeOwnsBackgroundRecovery) live = current;
+    }
     final rows = result['items'];
     if (rows is! List) throw const ClientError('invalid_response');
     for (final row in rows) {
       if (row is! Map) throw const ClientError('invalid_response');
     }
     if (adoptable) {
-      final match = rows
-          .where((row) => row['id'] == live.connectionId)
-          .firstOrNull;
-      if (match is Map<String, dynamic> && await _adopt(match, live)) {
+      final connection = live.connectionId;
+      final match = rows.where((row) => row['id'] == connection).firstOrNull;
+      if (match is Map<String, dynamic> &&
+          await _adopt(match, live, checkOwner: checkOwner)) {
         for (final row in rows) {
+          checkOwner();
           if (identical(row, match) || row['state'] == 'closed') continue;
           try {
             await api.call('DELETE', '$root/${_uuid(row['id'])}');
@@ -717,9 +877,10 @@ class WindowConnectionController extends ConnectionController {
         _synced = true;
         return true;
       }
+      checkOwner();
       _resumeWanted = live.desiredConnected;
       diagnosticStage = 'native_disconnect';
-      await _bounded(native.disconnect, kind: _NativeCall.stop);
+      await _stopReconciledTunnel(live);
       diagnosticStage = 'connection_reconcile';
     }
     // ADR-191: a close the server accepted (202 revoke_pending, ADR-186) is normal. Before, it
@@ -728,6 +889,7 @@ class WindowConnectionController extends ConnectionController {
     // still closing stays held: connect waits for it ([_closeOldLease]), a poll retries it.
     String? closing;
     for (final row in rows) {
+      checkOwner();
       if (row['state'] != 'closed') {
         _id = _uuid(row['id']);
         remotePending = true;
@@ -736,12 +898,26 @@ class WindowConnectionController extends ConnectionController {
         if (hasLease) closing ??= _id;
       }
     }
+    checkOwner();
     if (closing != null) {
       _id = closing;
       remotePending = true;
     }
     _synced = true;
     return false;
+  }
+
+  Future<void> _stopReconciledTunnel(NativeSnapshot expected) async {
+    final engine = native;
+    if (nativeOwnsBackgroundRecovery && engine is ReconcileStopHost) {
+      final stopped = await _bounded(
+        () => (engine as ReconcileStopHost).stopIfSnapshot(expected),
+        kind: _NativeCall.stop,
+      );
+      if (!stopped) throw const ClientError('native_state_unknown');
+      return;
+    }
+    await _bounded(native.disconnect, kind: _NativeCall.stop);
   }
 
   /// ADR-145 (2.2): native's state for reconcile, retried; throws `native_state_unknown`.
@@ -761,7 +937,11 @@ class WindowConnectionController extends ConnectionController {
 
   /// ADR-117: take over a running tunnel only if the server's view of this device's connection
   /// matches what native holds; the same checks as [_validate] for a first grant.
-  Future<bool> _adopt(Map<String, dynamic> value, NativeSnapshot live) async {
+  Future<bool> _adopt(
+    Map<String, dynamic> value,
+    NativeSnapshot live, {
+    required void Function() checkOwner,
+  }) async {
     final raw = value['window'];
     if (value['state'] != 'active' ||
         raw is! Map<String, dynamic> ||
@@ -821,6 +1001,7 @@ class WindowConnectionController extends ConnectionController {
       if (!await _bounded((native as RestoreHandover).adoptRestore))
         return false;
     }
+    checkOwner();
     final now = _clock.elapsedMilliseconds;
     _intentAt = now;
     var deadline = now + live.remainingMs;
@@ -836,11 +1017,13 @@ class WindowConnectionController extends ConnectionController {
         return false;
       }
     }
+    checkOwner();
     _id = value['id'] as String;
     _grant = raw;
     _config = value['client_config'] as String;
     selectedNode = value['node_id'] as String;
     _deadline = deadline;
+    _deadlineGeneration = dartRenewal ? generation : nativeGeneration;
     _renewIntent = null;
     _trafficBaseline = null;
     _lastTraffic = null;
@@ -866,6 +1049,7 @@ class WindowConnectionController extends ConnectionController {
     }
     // ADR-121: renewal moves from the ended restore engine to native renewal (or to this UI).
     if (dartRenewal) await _startNativeRenewal(raw);
+    checkOwner();
     return true;
   }
 
@@ -873,7 +1057,7 @@ class WindowConnectionController extends ConnectionController {
   /// Returns false if the attempt was cancelled meanwhile.
   Future<bool> _closeOldLease(int version) async {
     diagnosticStage = 'old_lease_cleanup';
-    await _cleanup();
+    if (!await _cleanup()) return false;
     for (var i = 0; hasLease && i < revokeWaitChecks; i++) {
       if (_cancelled(version)) return false;
       await Future<void>.delayed(revokeWaitInterval);
@@ -887,7 +1071,7 @@ class WindowConnectionController extends ConnectionController {
 
   @override
   Future<void> connect() async {
-    if (busy || _dead) return;
+    if (busy || _dead || _teardownBlocked) return;
     if (_polling) {
       // ADR-154: a tap while a poll runs (on return to the app it reconciles with native and
       // the server, up to one API timeout) waits for that poll instead of being dropped
@@ -900,7 +1084,12 @@ class WindowConnectionController extends ConnectionController {
         _working = false;
       }
       // The poll may have adopted native's tunnel or left a revoke pending: never replace it.
-      if (busy || _polling || _dead || hasLease || remotePending) {
+      if (busy ||
+          _polling ||
+          _dead ||
+          _teardownBlocked ||
+          hasLease ||
+          remotePending) {
         _emit();
         return;
       }
@@ -959,7 +1148,7 @@ class WindowConnectionController extends ConnectionController {
       // public key before asking the API to enumerate connections for it.
       await _ensureDevice();
       if (_cancelled(version)) return;
-      final adopted = await _reconcile();
+      final adopted = await _reconcile(stale: () => _cancelled(version));
       _resumeWanted = false; // This connect is the resume.
       _nativeExhausted = false; // The user tapped: a fresh streak.
       if (_restorePending) {
@@ -1028,6 +1217,7 @@ class WindowConnectionController extends ConnectionController {
       }
       _grant = grant;
       _deadline = deadline;
+      _deadlineGeneration = grant['generation'] as int;
       _resetGrace(); // ADR-162: a fresh lease from a reachable API.
       // A newly connected backend starts a new cumulative statistics lifetime.
       _trafficBaseline = 0;
@@ -1077,7 +1267,7 @@ class WindowConnectionController extends ConnectionController {
           retry = true;
         } else {
           // ADR-099: an automatic reconnect that hit a temporary failure keeps trying.
-          retry = _autoReconnecting && _retryCodes.contains(error);
+          retry = _autoReconnecting && _retryable(error);
         }
         if (retry) {
           _scheduleAutoReconnect(version);
@@ -1134,13 +1324,21 @@ class WindowConnectionController extends ConnectionController {
     startPolling();
   }
 
-  Future<Map<String, dynamic>> _create() async {
+  Future<Map<String, dynamic>> _create({bool settling = false}) async {
     try {
       final value = await api.call('POST', root, _createIntent);
       _id = _uuid(value['id']);
       _createIntent = null;
       return value;
     } on ClientError catch (e) {
+      // ADR-217: a storage failure cannot prove the admission was rolled back.
+      // Settle with the original key, even if a replay hits a temporary error
+      // before the server can look that key up. Never start the replayed grant.
+      if (nativeOwnsBackgroundRecovery &&
+          ((_autoReconnecting && e.code == 'storage_unavailable') ||
+              (settling && _retryableApiCodes.contains(e.code)))) {
+        rethrow;
+      }
       if (!{
         'network_unavailable',
         'api_unavailable',
@@ -1225,12 +1423,20 @@ class WindowConnectionController extends ConnectionController {
         : null;
     final client = api;
     final origin = _renewalOrigin ?? (client is Api ? client.origin : null);
-    if (windowSeconds == 90 || host == null || origin == null) {
+    if (_teardownBlocked ||
+        windowSeconds == 90 ||
+        host == null ||
+        origin == null) {
       return;
     }
     _nativeRenewalTriedAt = _clock.elapsedMilliseconds;
     try {
+      if (_checksTeardownFence) {
+        final live = await _bounded(native.snapshot);
+        if (_observeTeardown(live) || _teardownBlocked) return;
+      }
       final issued = await api.call('POST', '$root/$_id/renew-token');
+      if (_teardownBlocked) return;
       final token = issued['renew_token'];
       if (token is! String) return;
       // ADR-185: bounded. A late acceptance is the normal hand-off seen late: the poll follows
@@ -1307,6 +1513,7 @@ class WindowConnectionController extends ConnectionController {
     final config = _config;
     final apiUnreachable = lastApiError != null || _grace.active;
     if (!apiUnreachable ||
+        !_grantCurrent ||
         grant == null ||
         config == null ||
         _id == null ||
@@ -1366,7 +1573,9 @@ class WindowConnectionController extends ConnectionController {
   /// [stopNative]: false where native is already stopped and only the server revoke is retried
   /// (ADR-145 2.5: a pending revoke no longer stops native on every poll), or where native's
   /// state is unknown (ADR-145 2.2).
-  Future<void> _cleanup({bool stopNative = true}) async {
+  /// False means the local stop failed; the caller must not advance to server-only cleanup.
+  Future<bool> _cleanup({bool stopNative = true}) async {
+    if (!stopNative && _teardownBlocked) return false;
     if (stopNative) {
       try {
         await _bounded(native.disconnect, kind: _NativeCall.stop);
@@ -1378,12 +1587,17 @@ class WindowConnectionController extends ConnectionController {
         error = 'native_disconnect_failed';
         diagnosticStage = 'native_disconnect';
         phase = ConnectionPhase.failed;
-        return;
+        return false;
       }
+      _teardownBlocked = false;
+      if (error == _disconnectFailed) error = null;
     }
+    _closeStateUnknown = false;
     _awaitingFirstHandshake = false;
     _panelUp = false;
     _resetGrace();
+    _deadline = 0;
+    _deadlineGeneration = 0;
     _grant = null;
     _config = null;
     _renewIntent = null;
@@ -1395,7 +1609,8 @@ class WindowConnectionController extends ConnectionController {
     _dataStalled = false;
     _hasEstablishedHandshake = false;
     try {
-      if (_createIntent != null) await _create();
+      if (_createIntent != null) await _create(settling: true);
+      if (_teardownBlocked) return false;
       if (_id != null) {
         try {
           final value = await api.call('DELETE', '$root/$_id');
@@ -1428,6 +1643,7 @@ class WindowConnectionController extends ConnectionController {
       }
     }
     unawaited(refreshQuota());
+    return true;
   }
 
   /// ADR-124: ends the native "stay connected" wish. Best effort; never throws.
@@ -1442,6 +1658,86 @@ class WindowConnectionController extends ConnectionController {
       );
     } catch (_) {
       /* The engine stop that follows still happens. */
+    }
+  }
+
+  // ADR-222: a paused UI may only inspect a lease it explicitly stopped.
+  // Never replay an uncertain admission, stop native, or run reconciliation here.
+  (int, String)? _shortcutStop;
+  bool _checkingStop = false;
+
+  Future<void> disconnectFromShortcut() async {
+    final id = _id;
+    final version = _version + 1;
+    final held = _recoveryGated && !busy && _grant != null && !remotePending;
+    await disconnect();
+    if (held &&
+        id != null &&
+        _id == id &&
+        !_cancelled(version) &&
+        remotePending &&
+        revokeErrorCode == null &&
+        error == null) {
+      _shortcutStop = (version, id);
+    }
+  }
+
+  /// Read only this row before native consumes an addressed wake. If a
+  /// check was needed, apply its result synchronously *after* take() confirms
+  /// a fresh Start for this controller. Drop stale/competing wakes.
+  Future<ShortcutClose Function()?> prepareShortcutStart() async {
+    final stop = _shortcutStop;
+    if (stop == null || !_recoveryGated || !remotePending) return null;
+    final (version, id) = stop;
+    bool current() =>
+        _shortcutStop == stop &&
+        !_cancelled(version) &&
+        _recoveryGated &&
+        _synced &&
+        !busy &&
+        !_nativeStuck &&
+        _id == id &&
+        _createIntent == null &&
+        remotePending &&
+        revokeErrorCode == null &&
+        error == null &&
+        phase == ConnectionPhase.disconnected;
+    ShortcutClose unchanged() =>
+        current() ? ShortcutClose.proceed : ShortcutClose.stale;
+    if (_checkingStop) return () => ShortcutClose.stale;
+    if (!current()) return null;
+    _checkingStop = true;
+    try {
+      final row = await api
+          .call('GET', '$root/$id')
+          .timeout(const Duration(milliseconds: 1500));
+      if (!current()) return () => ShortcutClose.stale;
+      final state = row['state'];
+      if (row['id'] != id ||
+          row['device_id'] != _deviceId ||
+          (state != 'closed' && state != 'revoke_pending'))
+        return unchanged;
+      final live = await _bounded(
+        native.snapshot,
+      ).timeout(const Duration(milliseconds: 500));
+      if (live.up ||
+          live.restoreActive ||
+          live.desiredConnected ||
+          live.stopCategory != 'user_stop')
+        return () => ShortcutClose.stale;
+      return () {
+        if (!current()) return ShortcutClose.stale;
+        if (state == 'revoke_pending') return ShortcutClose.wait;
+        _shortcutStop = null;
+        _id = null;
+        remotePending = false;
+        _emit();
+        return ShortcutClose.proceed;
+      };
+    } catch (_) {
+      return unchanged; // Keep the hold; use the normal foreground close.
+    } finally {
+      _checkingStop = false;
     }
   }
 
@@ -1460,7 +1756,8 @@ class WindowConnectionController extends ConnectionController {
       await _bounded(native.disconnect, kind: _NativeCall.stop);
       await _connectWork;
       await _refreshWork;
-      await _cleanup();
+      if (user && _autoReconnectCodes.contains(error)) error = null;
+      if (!await _cleanup()) return;
       phase = ConnectionPhase.disconnected;
       detail = 'VPN на телефоне выключен';
       if (!remotePending) error = null;
@@ -1486,26 +1783,35 @@ class WindowConnectionController extends ConnectionController {
   /// to start a new connection while the server still holds the old one.
   Future<void> forceReset() async {
     if (!remotePending || busy || _dead) return;
+    // Exclude another Reset, connection, poll or shortcut until stop settles.
+    _closed = true;
     ++_version;
     _reconnectAfterCleanup = false;
     _resumeWanted = false;
     _deferredRecovery = null;
-    await _refreshWork;
-    pausePolling();
-    _pollWanted = false;
-    await _endUserIntent();
-    try {
-      await _bounded(native.disconnect, kind: _NativeCall.stop);
-    } catch (_) {
-      // The native deadline and Lockdown stay the fail-closed boundary.
-    }
-    _forgetLocalLease();
-    revokeErrorCode = null;
-    error = null;
-    if (diagnosticStage == 'revoke_delete') diagnosticStage = null;
-    phase = ConnectionPhase.disconnected;
-    detail = 'VPN на телефоне выключен';
     _emit();
+    try {
+      await _refreshWork;
+      await _endUserIntent();
+      await _bounded(native.disconnect, kind: _NativeCall.stop);
+      _teardownBlocked = false;
+      pausePolling();
+      _pollWanted = false;
+      _forgetLocalLease();
+      revokeErrorCode = null;
+      error = null;
+      if (diagnosticStage == 'revoke_delete') diagnosticStage = null;
+      phase = ConnectionPhase.disconnected;
+      detail = 'VPN на телефоне выключен';
+    } catch (_) {
+      // The stop was not acknowledged: keep the hold and allow another explicit stop.
+      error = 'native_disconnect_failed';
+      diagnosticStage = 'native_disconnect';
+      phase = ConnectionPhase.failed;
+    } finally {
+      _closed = false;
+      _emit();
+    }
   }
 
   // ADR-185 (ADR-165 item 1): every native call this poll awaits is bounded by [_bounded], so
@@ -1547,33 +1853,194 @@ class WindowConnectionController extends ConnectionController {
     statusHandshakeAgeSec = snapshot.handshakeAge;
     statusRemainingMs = snapshot.remainingMs;
     statusSampledAt = DateTime.now();
+    _nativeRenewLeadMs = snapshot.up && snapshot.nativeRenewal
+        ? snapshot.nativeRenewLeadMs
+        : null;
   }
 
   void _clearStatus() {
     statusHandshakeAgeSec = null;
     statusRemainingMs = null;
     statusSampledAt = null;
+    _nativeRenewLeadMs = null;
   }
 
-  /// Same rule as native renewal (NativeRenewal.renewBeforeMs) and [_renewBefore] above.
+  /// Show the owner's own time-based policy. An older native snapshot with no
+  /// margin must not be interpreted using Dart's earlier fallback schedule.
   @override
-  int? get renewLeadMs => _panelUp ? null : _renewBefore;
+  int? get renewLeadMs => _panelUp
+      ? null
+      : _nativeRenewing
+      ? _nativeRenewLeadMs
+      : _renewBefore;
+
+  /// ADR-144/205: observe the same fenced lease before and after a monitor
+  /// request. A replacement belongs to native, never to this poll's cleanup.
+  bool _observeHeldWindow(NativeSnapshot snapshot, {ClientError? refusal}) {
+    if (_observeTeardown(snapshot)) return false;
+    _recordContext(snapshot);
+    _nativeRenewing = snapshot.nativeRenewal;
+    if (snapshot.state != null) {
+      _nativeState = snapshot.state;
+      _nativeReason = snapshot.stateReason;
+    }
+    if ((!snapshot.up && snapshot.restoreActive) ||
+        (snapshot.up &&
+            snapshot.connectionId != null &&
+            snapshot.connectionId != _id)) {
+      _forgetLocalLease();
+      if (!snapshot.up) {
+        _waitForRestore();
+      } else {
+        _applyNative(snapshot);
+      }
+      return false;
+    }
+    if (snapshot.handshakeSeen) _nativeHandshakeSeen = true;
+    // A native Stop (tile, other owner) is not an unexpected service death.
+    if (nativeOwnsBackgroundRecovery &&
+        !snapshot.up &&
+        !snapshot.desiredConnected) {
+      if (snapshot.stopCategory == 'user_stop')
+        throw const ClientError('user_stop');
+      if (snapshot.stopCategory == 'permission_revoked')
+        throw const ClientError('vpn_revoked');
+    }
+    // A definitive server refusal must not turn into native_down and
+    // restart a revoked lease via offline resume after an earlier outage.
+    if (refusal != null && snapshot.reason != 'vpn_revoked') throw refusal;
+    if (!snapshot.up || snapshot.remainingMs <= 0) {
+      throw ClientError(_stopCode(snapshot));
+    }
+    final now = _clock.elapsedMilliseconds;
+    if (_grace.ended(now, _deadline)) throw const ClientError('lease_expired');
+    if (snapshot.nativeRenewal) {
+      final generation = snapshot.windowGeneration;
+      // Only a new generation already applied by Android can move the
+      // deadline later. Replays or incomplete snapshots may only shorten it.
+      final end = now + snapshot.remainingMs;
+      if (snapshot.connectionId == _id &&
+          generation != null &&
+          generation > _deadlineGeneration &&
+          generation >= (_grant!['generation'] as int) &&
+          snapshot.remainingMs <= maxWindowMs) {
+        _deadline = end;
+        _deadlineGeneration = generation;
+      } else {
+        _deadline = min(_deadline, end);
+      }
+    }
+    if (now >= _deadline) throw const ClientError('lease_expired');
+    return true;
+  }
 
   Future<void> _refresh(int version) async {
+    final ownership = _foregroundEpoch;
+    NativeSnapshot? observed;
+    bool stale() =>
+        _cancelled(version) ||
+        (nativeOwnsBackgroundRecovery && ownership != _foregroundEpoch);
+
+    // A DELETE that finished in another lifecycle epoch cannot schedule an
+    // admission. Reconcile in the foreground even if the old row just closed.
+    bool staleAfterClose() {
+      if (!stale()) return false;
+      if (!_cancelled(version) && _createIntent == null) {
+        _synced = false;
+        _reconnectAfterCleanup = false;
+        _resumeWanted = false;
+        _waitForRestore();
+      }
+      return true;
+    }
+
     try {
+      if (_teardownBlocked) {
+        if (_recoveryGated || _lateNative > 0) return;
+        // Correctly unseal after native retries a failed stop itself;
+        // failed/stale reads must not turn it into a server-only close.
+        final teardownEpoch = _teardownEpoch;
+        NativeSnapshot actual;
+        try {
+          actual = await _bounded(native.snapshot);
+        } catch (_) {
+          return;
+        }
+        if (stale() ||
+            teardownEpoch != _teardownEpoch ||
+            _observeTeardown(actual)) {
+          return;
+        }
+        _teardownBlocked = false;
+        error = null;
+        _synced = false;
+        // Keep any uncertain create intent. Reconcile everything else from native.
+        if (_createIntent == null) {
+          _forgetLocalLease();
+          if (actual.up || actual.restoreActive) {
+            _waitForRestore();
+          } else {
+            phase = ConnectionPhase.disconnected;
+            detail = 'VPN на телефоне выключен';
+          }
+        }
+      }
       await _ensureDevice();
-      if (_cancelled(version)) return;
+      if (stale()) return;
       // ADR-144: in the background never revoke or reconcile: both can stop the tunnel that
       // native now owns. The foreground does it.
       if (_recoveryGated && (remotePending || !_synced)) return;
       if (remotePending) {
+        // ADR-232: Android may have restored a tunnel while this UI was paused.
+        // Never repeat a DELETE on evidence older than that owner. A pending
+        // admission (no id) still has to be settled with its original key.
+        if (error == 'native_disconnect_failed') return;
+        if (_checksTeardownFence && _id != null && _createIntent == null) {
+          NativeSnapshot live;
+          try {
+            live = await _bounded(native.snapshot);
+          } catch (_) {
+            if (!stale()) _closeStateUnknown = true;
+            return;
+          }
+          if (stale() || _observeTeardown(live)) return;
+          _closeStateUnknown = false;
+          if (live.up || live.restoreActive) {
+            ++_version; // Cancel any queued recovery for the old owner.
+            _reconnectAfterCleanup = false;
+            _resumeWanted = false;
+            _forgetLocalLease();
+            revokeErrorCode = null;
+            _waitForRestore(); // Next poll adopts the live owner before cleaning old rows.
+            return;
+          }
+          if ((_reconnectAfterCleanup ||
+                  _resumeWanted ||
+                  _scheduledRetry == version) &&
+              !live.desiredConnected &&
+              (live.stopCategory == 'user_stop' ||
+                  live.stopCategory == 'permission_revoked')) {
+            ++_version;
+            _reconnectAfterCleanup = false;
+            _resumeWanted = false;
+            if (live.stopCategory == 'user_stop') {
+              phase = ConnectionPhase.disconnected;
+              detail = 'VPN на телефоне выключен';
+              error = null;
+            } else {
+              phase = ConnectionPhase.failed;
+              error = 'vpn_revoked';
+            }
+          }
+        }
         // ADR-145 (2.5): native was stopped when the revoke started; retry only the revoke.
         await _cleanup(stopNative: false);
+        if (staleAfterClose()) return;
         // ADR-119: the stopped connection finished closing; now the reconnect can start.
-        if (!hasLease && _reconnectAfterCleanup && !_cancelled(version)) {
+        if (!hasLease && _reconnectAfterCleanup) {
           _reconnectAfterCleanup = false;
           _scheduleAutoReconnect(version);
-        } else if (!hasLease && _resumeWanted && !_cancelled(version)) {
+        } else if (!hasLease && _resumeWanted) {
           // ADR-191: reconcile left an old row closing while the user still wants the VPN.
           _resumeWanted = false;
           _scheduleResume(version);
@@ -1585,7 +2052,7 @@ class WindowConnectionController extends ConnectionController {
       // this poll reconciles with a fresh snapshot (the stop left the controller unsynced).
       if (_nativeStuck) {
         if (_lateNative == 0) await _stopLateStart();
-        if (_cancelled(version)) return;
+        if (stale()) return;
         if (_nativeStuck) {
           error = 'native_timeout';
           return;
@@ -1594,15 +2061,15 @@ class WindowConnectionController extends ConnectionController {
       // ADR-115: a panel session has no lease to reconcile; only the engine's liveness.
       if (_panelUp) {
         final snapshot = await _bounded(native.snapshot);
-        if (_cancelled(version)) return;
+        if (stale() || _observeTeardown(snapshot)) return;
         if (!snapshot.up) throw ClientError(_stopCode(snapshot));
         return;
       }
       // Fresh OTP sessions are not bound to a device until this phone registers
       // its local public key. Bind first so the per-device reconciliation query
       // can safely return this phone's prior connections (if any).
-      final adopted = await _reconcile();
-      if (_cancelled(version)) return;
+      final adopted = await _reconcile(stale: stale);
+      if (stale()) return;
       if (_restorePending) {
         _waitForRestore();
         return;
@@ -1646,41 +2113,9 @@ class WindowConnectionController extends ConnectionController {
       if (_id == null) return;
       diagnosticStage = 'tunnel_monitor';
       var snapshot = await _bounded(native.snapshot);
-      if (_cancelled(version)) return;
-      _recordContext(snapshot);
-      _nativeRenewing = snapshot.nativeRenewal;
-      if (snapshot.state != null) {
-        _nativeState = snapshot.state;
-        _nativeReason = snapshot.stateReason;
-      }
-      // ADR-144: native moved on without this controller (it restores, or runs another
-      // connection it restored meanwhile). Never stop that tunnel: forget the local view and
-      // let the next reconcile adopt it.
-      if (snapshot.state != null &&
-          ((!snapshot.up && snapshot.restoreActive) ||
-              (snapshot.up &&
-                  snapshot.connectionId != null &&
-                  snapshot.connectionId != _id))) {
-        _forgetLocalLease();
-        if (!snapshot.up) {
-          _waitForRestore();
-        } else {
-          _applyNative(snapshot);
-        }
-        return;
-      }
-      // Read before any stop check below, so a window that just ended still reports it.
-      if (snapshot.handshakeSeen) _nativeHandshakeSeen = true;
-      // While native renews, its deadline is authoritative: Dart timers may have slept.
-      if (snapshot.nativeRenewal && snapshot.up && snapshot.remainingMs > 0)
-        _deadline = _clock.elapsedMilliseconds + snapshot.remainingMs;
-      if (_clock.elapsedMilliseconds >= _deadline ||
-          !snapshot.up ||
-          snapshot.remainingMs <= 0)
-        throw ClientError(_stopCode(snapshot));
-      // ADR-162: the offline grace is over (never later than the lease): stop as at expiry.
-      if (_grace.ended(_clock.elapsedMilliseconds, _deadline))
-        throw const ClientError('lease_expired');
+      if (stale()) return;
+      observed = snapshot;
+      if (!_observeHeldWindow(snapshot)) return;
       _inboundTraffic.observe(
         snapshot.receivedBytes,
         _clock.elapsedMilliseconds,
@@ -1721,6 +2156,7 @@ class WindowConnectionController extends ConnectionController {
           traffic >= _trafficBaseline! &&
           traffic - _trafficBaseline! >= (_grant!['budget_bytes'] as int) ~/ 2;
       if (_renewIntent == null &&
+          _grantCurrent &&
           !snapshot.nativeRenewal &&
           (_deadline - _clock.elapsedMilliseconds <= _renewBefore ||
               trafficSuggestsRenewal)) {
@@ -1742,19 +2178,64 @@ class WindowConnectionController extends ConnectionController {
       diagnosticStage = _renewIntent != null
           ? 'window_renewal'
           : 'tunnel_monitor';
-      var value = await api.call('GET', '$root/$_id');
-      if (_cancelled(version)) return;
+      final observingNative =
+          _renewIntent == null && (snapshot.nativeRenewal || !_grantCurrent);
+      final monitoredId = _id;
+      late Map<String, dynamic> value;
+      ClientError? readError;
+      try {
+        value = await api.call('GET', '$root/$_id');
+      } on ClientError catch (e) {
+        if (!observingNative) rethrow;
+        readError = e;
+      }
+      if (stale() || _id != monitoredId) return;
+      if (observingNative) {
+        // The API can be slow, pending, stale or unreachable. Check Android's
+        // actual fence before deciding that the pre-request deadline expired.
+        // Reuse the normal second snapshot; never queue reads after a timeout.
+        try {
+          snapshot = await _bounded(native.snapshot);
+        } on ClientError {
+          rethrow;
+        } catch (_) {
+          throw const ClientError('native_state_unknown');
+        }
+        if (stale() || _id != monitoredId) return;
+        observed = snapshot;
+        final refusal = readError != null
+            ? (_transientApiCodes.contains(readError.code) ? null : readError)
+            : value['state'] != 'active' && value['state'] != 'pending'
+            ? const ClientError('window_not_active')
+            : null;
+        if (!_observeHeldWindow(snapshot, refusal: refusal)) return;
+        if (readError != null) throw readError;
+      }
       if (_renewIntent != null) {
+        if (_checksTeardownFence) {
+          // A local failure during the preceding GET must not mint another grant.
+          snapshot = await _bounded(native.snapshot);
+          if (stale() || _id != monitoredId) return;
+          observed = snapshot;
+          if (!_observeHeldWindow(snapshot)) return;
+        }
         // Same immutable request on response loss. Only GET active ACK extends native.
         await api.call('POST', '$root/$_id/renew', _renewIntent);
-        if (_cancelled(version)) return;
+        if (stale()) return;
         value = await api.call('GET', '$root/$_id');
+        if (_checksTeardownFence) {
+          if (stale() || _id != monitoredId) return;
+          snapshot = await _bounded(native.snapshot);
+          if (stale() || _id != monitoredId) return;
+          observed = snapshot;
+          if (!_observeHeldWindow(snapshot)) return;
+        }
       }
-      if (_cancelled(version)) return;
+      if (stale()) return;
       if (_clock.elapsedMilliseconds >= _deadline)
         throw const ClientError('lease_expired');
       if (value['state'] == 'pending' &&
-          (_renewIntent != null || snapshot.nativeRenewal)) {
+          (_renewIntent != null || observingNative)) {
         if (_applyNative(snapshot))
           return; // ADR-144: native's state, as below.
         final confirmed = _establishedStatusConfirmed(snapshot);
@@ -1768,9 +2249,14 @@ class WindowConnectionController extends ConnectionController {
             : 'Ожидается подтверждение продления';
         return;
       }
-      final grant = _validate(value, nativeRenewal: snapshot.nativeRenewal);
-      if (grant['generation'] != _grant!['generation'] &&
-          snapshot.nativeRenewal) {
+      final grant = _validate(value, nativeRenewal: observingNative);
+      if (observingNative && grant['generation'] != _deadlineGeneration) {
+        // Either answer can lead. Keep native in charge until both agree;
+        // never roll back to stale API metadata or renew an unconfirmed grant.
+        _applyNative(snapshot);
+        return;
+      }
+      if (grant['generation'] != _grant!['generation'] && observingNative) {
         // Native already advanced its own deadline (possibly several generations while the app
         // slept); adopt the grant and keep mirroring the native deadline.
         _grant = grant;
@@ -1787,9 +2273,10 @@ class WindowConnectionController extends ConnectionController {
         await _bounded(
           () => _native.advanceWindow(grant, end - _clock.elapsedMilliseconds),
         );
-        if (_cancelled(version)) return;
+        if (stale()) return;
         _grant = grant;
         _deadline = end;
+        _deadlineGeneration = grant['generation'] as int;
         _trafficBaseline =
             _renewTrafficAnchor != null &&
                 traffic != null &&
@@ -1800,13 +2287,18 @@ class WindowConnectionController extends ConnectionController {
         _renewIntent = null;
       }
       diagnosticStage = 'tunnel_monitor';
-      snapshot = await _bounded(native.snapshot);
-      if (_cancelled(version)) return;
-      _recordContext(snapshot);
-      if (!snapshot.up ||
-          snapshot.remainingMs <= 0 ||
-          _clock.elapsedMilliseconds >= _deadline)
-        throw ClientError(_stopCode(snapshot));
+      if (!observingNative) {
+        snapshot = await _bounded(native.snapshot);
+        if (stale() || _id != monitoredId) return;
+        observed = snapshot;
+        if (_observeTeardown(snapshot)) return;
+        _recordContext(snapshot);
+        if (!snapshot.up ||
+            snapshot.remainingMs <= 0 ||
+            _clock.elapsedMilliseconds >= _deadline) {
+          throw ClientError(_stopCode(snapshot));
+        }
+      }
       error = null;
       lastApiError = null;
       _resetGrace(); // ADR-162: the API answered and the window is current again.
@@ -1822,11 +2314,11 @@ class WindowConnectionController extends ConnectionController {
               _clock.elapsedMilliseconds - triedAt >=
                   nativeRenewalRetry.inMilliseconds)) {
         await _startNativeRenewal(_grant!);
-        if (_cancelled(version)) return;
+        if (stale()) return;
       }
       // ADR-144: on Android native's state is the status (180 s handshake rule, inbound data,
       // network change, stall); the Dart rule below remains for Windows and older builds.
-      if (_applyNative(snapshot)) return;
+      if (_teardownBlocked || _applyNative(snapshot)) return;
       final confirmed = _establishedStatusConfirmed(snapshot);
       phase = confirmed
           ? ConnectionPhase.connected
@@ -1844,7 +2336,7 @@ class WindowConnectionController extends ConnectionController {
                 'Нажмите «Отключить VPN» и подключитесь заново.'
           : 'Ожидается сеть и handshake';
     } catch (e) {
-      if (_cancelled(version)) return;
+      if (stale()) return;
       // API shape failures are raised as ClientError('invalid_response'). Any
       // other exception here can come from the native bridge (for example,
       // reading the app-private device key) and must not be mislabeled as an
@@ -1915,7 +2407,34 @@ class WindowConnectionController extends ConnectionController {
       }
       if (!_transientApiCodes.contains(code) || deadlinePassed) {
         phase = ConnectionPhase.failed;
-        await _cleanup();
+        if (nativeOwnsBackgroundRecovery && native is ReconcileStopHost) {
+          if (observed == null) {
+            _synced = false;
+            error = 'native_state_unknown';
+            return;
+          }
+          try {
+            await _stopReconciledTunnel(observed);
+          } catch (_) {
+            if (stale()) return;
+            _synced = false;
+            error = 'native_state_unknown';
+            return;
+          }
+          if (stale()) return;
+          await _cleanup(stopNative: false);
+        } else if (!await _cleanup()) {
+          return;
+        }
+        if (staleAfterClose()) return;
+        if (code == 'user_stop') {
+          _reconnectAfterCleanup = false;
+          _resumeWanted = false;
+          phase = ConnectionPhase.disconnected;
+          detail = 'VPN на телефоне выключен';
+          error = revokeErrorCode == null ? null : 'revoke_unconfirmed';
+          return;
+        }
         if (code == 'handshake_not_established') {
           // ADR-145 (2.4): one more try on a fresh lease, then a clear terminal error.
           if (_handshakeRetries < maxHandshakeRetries) {
@@ -1974,6 +2493,10 @@ class WindowConnectionController extends ConnectionController {
   };
   bool _autoReconnecting = false;
 
+  bool _retryable(String? code) =>
+      _retryCodes.contains(code) ||
+      (nativeOwnsBackgroundRecovery && _retryableApiCodes.contains(code));
+
   /// Why the tunnel is gone. Only a window that really ran out is 'lease_expired'; if the phone
   /// stopped the VPN while time was left (another VPN, system toggle, service restart) say so.
   String _stopCode(NativeSnapshot snapshot) =>
@@ -1992,13 +2515,14 @@ class WindowConnectionController extends ConnectionController {
   void _scheduleAutoReconnect(int version) {
     final base = autoReconnectDelay;
     if (base == null) return;
+    _scheduledRetry = version;
     final step = _recovery.take();
     final delay = Duration(microseconds: (base.inMicroseconds * step).round());
     Future<void> fire() async {
       if (_dead ||
           _version != version ||
           phase != ConnectionPhase.failed ||
-          !_retryCodes.contains(error)) {
+          !_retryable(error)) {
         return;
       }
       // ADR-142: in the background native owns recovery; try again only once in the foreground.

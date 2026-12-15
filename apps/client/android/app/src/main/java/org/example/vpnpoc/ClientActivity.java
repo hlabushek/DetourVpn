@@ -35,6 +35,7 @@ public final class ClientActivity extends FlutterActivity {
     private static final long I028_DIAGNOSTICS_LIMIT = 32768;
     private static volatile String i028CurrentStage = "unknown";
     private MethodChannel.Result permissionResult;
+    private MethodChannel tileChannel;
     /** ADR-152: the installed-app list (icons) runs here, never on the tunnel worker. */
     private static final java.util.concurrent.ExecutorService APPS_IO =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -76,6 +77,31 @@ public final class ClientActivity extends FlutterActivity {
     @Override public void configureFlutterEngine(FlutterEngine engine) {
         super.configureFlutterEngine(engine);
         owner().uiEngine(true); // ADR-125: this engine's controller owns reconnects while attached.
+        tileChannel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(),
+                "project.vpn/quick-tile.v1");
+        tileChannel.setMethodCallHandler((call, result) -> {
+            if (!"take".equals(call.method)) { result.notImplemented(); return; }
+            var guard = getSystemService(android.app.KeyguardManager.class);
+            result.success(owner().tileRequest.take(guard != null && !guard.isKeyguardLocked()
+                    && !guard.isDeviceLocked(), owner().generation.get(), SystemClock.elapsedRealtime(),
+                    call.arguments));
+        });
+        owner().tileChannel = tileChannel;
+        new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "project.vpn/home-widget.v1")
+            .setMethodCallHandler((call, result) -> {
+                if (!"location".equals(call.method)) { result.notImplemented(); return; }
+                ClientApplication app = owner();
+                String connection = call.argument("connection");
+                String label = call.argument("label");
+                app.worker.execute(() -> {
+                    if (connection != null && connection.equals(app.window.connection)) {
+                        app.widgetConnection = connection;
+                        app.widgetLocation = label;
+                        DetourWidgets.changed(app, DetourWidgets.read(app).kind);
+                    }
+                });
+                result.success(null);
+            });
         new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "project.vpn/tunnel.v1")
             .setMethodCallHandler(this::handle);
         // ADR-144: the native connection state, pushed on every change. UI engine only; the
@@ -159,6 +185,12 @@ public final class ClientActivity extends FlutterActivity {
             return;
         }
         if (call.method.equals("permission")) {
+            // ADR-219: a shortcut may reach the authenticated controller while the Activity is
+            // stopped. It must neither present consent nor launch optional education from there.
+            if (!owner().uiForeground) {
+                result.success(QuickActions.consent(owner()) == null);
+                return;
+            }
             // ADR-145 (2.1): the whole consent step of a connect, before any API call: VPN
             // consent, then (once) notifications on Android 13+, then (once) the battery
             // exemption with an explanation. Only the VPN consent decides the answer.
@@ -218,6 +250,7 @@ public final class ClientActivity extends FlutterActivity {
             return;
         }
         if (call.method.equals("appUpdateInstall")) {
+            if (EngineAssembly.USES_LIBBOX) { result.success("installer_unavailable"); return; }
             handleUpdateInstall(call, result);
             return;
         }
@@ -281,12 +314,22 @@ public final class ClientActivity extends FlutterActivity {
             });
             return;
         }
-        if (!java.util.Set.of("publicKey", "prove", "connect", "connectWindow", "advanceWindow",
-                "disconnect", "snapshot", "sessionRead", "sessionWrite", "pendingLoginRead",
+        if (call.method.equals("measureTrafficRate")) {
+            // Read only: no URL, route, credentials, IDs or user-controlled duration.
+            ClientApplication app = owner();
+            app.worker.execute(() -> app.measureTrafficRate(sample -> runOnUiThread(() ->
+                    result.success(java.util.Map.of("status", sample.status(),
+                            "downKbit", sample.downKbit(), "upKbit", sample.upKbit())))));
+            return;
+        }
+        if (!java.util.Set.of("capabilities", "publicKey", "prove", "connect", "connectWindow", "advanceWindow",
+                "disconnect", "stopIfSnapshot", "snapshot", "sessionRead", "sessionWrite", "pendingLoginRead",
                 "pendingLoginWrite", "splitRead", "splitModeRead", "splitLastModeRead",
                 "splitWrite", "splitDomainsRead", "nodeRead", "nodeWrite",
                 "connectedSinceRead", "connectedSinceWrite",
-                "startNativeRenewal", "adoptRestore", "dnsRead", "dnsWrite", "setIntent").contains(call.method)) {
+                "startNativeRenewal", "adoptRestore", "dnsRead", "dnsWrite", "setIntent",
+                "vpnProfilesRead", "vpnProfilesWrite", "vpnProfileSettingsRead",
+                "vpnProfileSettingsApply").contains(call.method)) {
             result.notImplemented(); return;
         }
         ClientApplication app = owner();
@@ -297,6 +340,8 @@ public final class ClientActivity extends FlutterActivity {
             result.error("native_operation_failed", "Операция VPN не выполнена", null);
             return;
         }
+        // Close the in-memory restore gate now, even if SDK init failed or the worker is busy.
+        if (userStop) app.sealUserStop();
         if (call.method.equals("disconnect") || userStop) {
             app.generation.incrementAndGet();
             if (permissionResult != null) { permissionResult.success(false); permissionResult = null; }
@@ -305,11 +350,18 @@ public final class ClientActivity extends FlutterActivity {
         final long submittedAt = SystemClock.elapsedRealtime();
         app.worker.execute(() -> {
             try {
+                if (userStop) {
+                    app.userDisconnect();
+                    runOnUiThread(() -> result.success(null));
+                    return;
+                }
                 // Session erasure must remain available even when native SDK init fails.
                 boolean storage = call.method.equals("sessionRead") || call.method.equals("sessionWrite")
                         || call.method.equals("pendingLoginRead") || call.method.equals("pendingLoginWrite");
                 boolean preference = call.method.equals("nodeRead") || call.method.equals("nodeWrite")
-                        || call.method.equals("connectedSinceRead") || call.method.equals("connectedSinceWrite");
+                        || call.method.equals("connectedSinceRead") || call.method.equals("connectedSinceWrite")
+                        || call.method.equals("vpnProfilesRead") || call.method.equals("vpnProfilesWrite")
+                        || call.method.equals("vpnProfileSettingsRead");
                 // ADR-155: a native init that failed at process start is tried again here.
                 if (!storage && !preference) app.ensureNative();
                 if (storage && app.vault == null) throw new IllegalStateException();
@@ -317,6 +369,9 @@ public final class ClientActivity extends FlutterActivity {
                 Object value = null;
                 switch (call.method) {
                     case "sessionRead":
+                        // ADR-219: a headless tap is rotating this record. The UI restore retries
+                        // storage failures; never rotate the same refresh token from two engines.
+                        if (app.quickStarting()) throw new IllegalStateException();
                         String saved = app.vault.read("session");
                         value = saved == null ? null : jsonMap(
                                 new org.json.JSONObject(saved), "origin", "refresh_token");
@@ -336,18 +391,45 @@ public final class ClientActivity extends FlutterActivity {
                         app.vault.write("login", loginRecord == null ? null : new org.json.JSONObject(loginRecord).toString());
                         break;
                     case "nodeRead":
-                        value = getSharedPreferences("connection", MODE_PRIVATE).getString("selected_node", null);
+                        value = VpnProfileSettings.selectedNode(this);
                         break;
                     case "nodeWrite":
-                        String selectedNode = call.argument("id");
-                        if (selectedNode != null && !selectedNode.matches(
-                                "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))
-                            throw new IllegalArgumentException();
-                        var nodePreferences = getSharedPreferences("connection", MODE_PRIVATE).edit();
-                        if (selectedNode == null) nodePreferences.remove("selected_node");
-                        else nodePreferences.putString("selected_node", selectedNode);
-                        if (!nodePreferences.commit()) throw new IllegalStateException();
+                        VpnProfileSettings.writeNode(this, call.argument("id"));
                         break;
+                    case "vpnProfilesRead":
+                        value = VpnProfileSettings.routing(this).getString("vpn_profiles_v1", "[]");
+                        break;
+                    case "vpnProfilesWrite": {
+                        String payload = call.argument("json");
+                        if (payload == null || payload.length() > 262144
+                                || new org.json.JSONArray(payload).length() > 5)
+                            throw new IllegalArgumentException();
+                        if (!VpnProfileSettings.routing(this).edit()
+                                .putString("vpn_profiles_v1", payload).commit())
+                            throw new IllegalStateException();
+                        break;
+                    }
+                    case "vpnProfileSettingsRead":
+                        value = VpnProfileSettings.read(this).wire();
+                        break;
+                    case "vpnProfileSettingsApply": {
+                        if (app.provider == null || app.provider.isUp()
+                                || ClientApplication.wantsConnected(this)
+                                || app.restoreEngineAlive())
+                            throw new IllegalStateException();
+                        var setting = VpnProfileSettings.validate(call.argument("settings"),
+                                getPackageName(), app.provider.capabilities().contains("domain-routing.v1"),
+                                name -> {
+                                    try {
+                                        getPackageManager().getApplicationInfo(name, 0);
+                                        return true;
+                                    } catch (PackageManager.NameNotFoundException missing) {
+                                        return false;
+                                    }
+                                });
+                        setting.apply(this);
+                        break;
+                    }
                     case "connectedSinceRead": {
                         // Display only: when the UI first saw this connection up (home-screen timer).
                         var since = getSharedPreferences("connection", MODE_PRIVATE);
@@ -376,6 +458,9 @@ public final class ClientActivity extends FlutterActivity {
                         if (!since.commit()) throw new IllegalStateException();
                         break;
                     }
+                    case "capabilities":
+                        value = new java.util.ArrayList<>(app.provider.capabilities());
+                        break;
                     case "splitRead": value = selectedPackages(); break;
                     case "splitDomainsRead":
                         value = new java.util.ArrayList<>(getSharedPreferences("routing", MODE_PRIVATE)
@@ -461,7 +546,7 @@ public final class ClientActivity extends FlutterActivity {
                     case "startNativeRenewal":
                         // ADR-097: only for the tunnel this call raced against; a disconnect in
                         // between bumps the generation and the renewer refuses to start.
-                        if (generation != app.generation.get() || !app.provider.isUp()
+                        if (app.window.closing || generation != app.generation.get() || !app.provider.isUp()
                                 || app.deadline <= 0) throw new IllegalStateException();
                         // ADR-136/140: an unadopted restore engine owns renewal; under Lockdown
                         // native needs a protected path. A refusal keeps Dart renewing.
@@ -480,14 +565,32 @@ public final class ClientActivity extends FlutterActivity {
                     case "publicKey": value = app.key.getPublicKey().toBase64(); break;
                     case "prove": value = KeyConfirmation.answer(app.key,
                         call.argument("ephemeralKey"), call.argument("transcript")); break;
-                    case "snapshot": value = app.snapshot(); break;
+                    case "snapshot":
+                        var snapshot = app.snapshot();
+                        snapshot.put("processGeneration", app.generation.get());
+                        value = snapshot;
+                        break;
+                    case "stopIfSnapshot":
+                        Object expected = call.argument("processGeneration");
+                        long actual = app.generation.get();
+                        var live = app.snapshot();
+                        value = false;
+                        if (app.uiForeground && ReconcileFence.matches(
+                                expected, actual, call.argument("up"),
+                                call.argument("connection"), call.argument("windowGeneration"),
+                                call.argument("restoreActive"), live)
+                                && app.generation.compareAndSet(actual, actual + 1)) {
+                            app.stop();
+                            value = true;
+                        }
+                        break;
                     case "disconnect": app.stop(); break;
-                    case "setIntent": app.userDisconnect(); break;
                     case "connect":
                     case "connectWindow":
                         boolean renewable = call.method.equals("connectWindow");
                         Number duration = call.argument("remainingMs");
-                        if (duration == null || duration.longValue() <= 0 || duration.longValue() > (renewable ? WindowDeadline.MAX_MS : 60000)
+                        if (app.window.closing || duration == null || duration.longValue() <= 0
+                                || duration.longValue() > (renewable ? WindowDeadline.MAX_MS : 60000)
                                 || generation != app.generation.get() || app.provider.isUp()
                                 || VpnService.prepare(this) != null) throw new IllegalStateException();
                         long deadline = submittedAt + duration.longValue();
@@ -780,6 +883,8 @@ public final class ClientActivity extends FlutterActivity {
         }
     }
     @Override public void cleanUpFlutterEngine(FlutterEngine engine) {
+        if (owner().tileChannel == tileChannel) owner().tileChannel = null;
+        if (tileChannel != null) tileChannel.setMethodCallHandler(null);
         if (permissionResult != null) { permissionResult.success(false); permissionResult = null; }
         owner().uiEngine(false); // ADR-125: not a disconnect; native may start recovery later.
         super.cleanUpFlutterEngine(engine);

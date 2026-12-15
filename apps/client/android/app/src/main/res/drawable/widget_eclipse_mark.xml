@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="25dp"
+    android:height="19dp"
+    android:viewportWidth="100"
+    android:viewportHeight="76">
+    <!-- DetourVPN's original cloud silhouette, trimmed where the satellite overlaps.
+         The satellite is solid white; the cutout around it is genuinely transparent. -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6,46.313C6,35.109 15.337,25.655 27.942,23.554C39.963,21.57 43.931,12 57.353,12C60.719,12 63.503,12.583 65.893,13.526A9.152,9.152 0 0,0 79.64,24.095C79.949,24.351 80.261,24.599 80.578,24.838C87.698,29.857 94,35.342 94,46.08C94,59.034 82.796,69.538 69.841,69.538C63.072,69.538 58.403,67.204 50.35,67.204C42.18,67.204 38.796,69.538 31.21,69.538C17.204,69.538 6,59.034 6,46.313Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M68.216,16.488A6.336,6.336 0 1,0 80.888,16.488A6.336,6.336 0 1,0 68.216,16.488Z" />
+</vector>

@@ -83,6 +83,7 @@ class Native extends FakeNative implements WindowNative {
 class RenewingNative extends Native implements NativeRenewalHost {
   final handoffs = <Map<String, Object?>>[];
   bool renewing = false;
+  int? reportedRenewLeadMs;
 
   /// ADR-117: the window the native fence holds (what ClientApplication.snapshot reports).
   String? heldConnection;
@@ -104,6 +105,7 @@ class RenewingNative extends Native implements NativeRenewalHost {
     receivedBytes: received,
     reason: reason,
     nativeRenewal: renewing && up,
+    nativeRenewLeadMs: reportedRenewLeadMs,
     connectionId: up ? heldConnection : null,
     windowGeneration: up ? heldGeneration : null,
   );
@@ -174,6 +176,7 @@ class WindowsApi implements TunnelApi {
   String? invalidResponsePath;
   int creates = 0;
   int grantBudget = 1048576;
+  int grantSeconds = 90;
   int deletes = 0;
   final budgets = <int>[];
   final renewKeys = <String>[];
@@ -199,7 +202,9 @@ class WindowsApi implements TunnelApi {
       'generation': generation,
       'public_key': 'test-only-public-key',
       'issued_at': issued.toIso8601String(),
-      'not_after': issued.add(const Duration(seconds: 90)).toIso8601String(),
+      'not_after': issued
+          .add(Duration(seconds: grantSeconds))
+          .toIso8601String(),
       'budget_bytes': grantBudget,
     },
   };
@@ -363,22 +368,22 @@ void main() {
       expect(api.creates, 0, reason: 'no second connection while one is held');
     },
   );
+  testWidgets('routing row opens application rules directly while VPN is off', (
+    tester,
+  ) async {
+    await tester.pumpWidget(settingsHost());
+    expect(
+      find.text('Выберите, какие приложения работают через VPN'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Маршрутизация'));
+    await settle(tester);
+    expect(find.byType(SplitAppsScreen), findsOneWidget);
+    expect(find.text('Маршрутизация'), findsOneWidget);
+    expect(find.text('Отключить VPN?'), findsNothing);
+  });
   testWidgets(
-    'apps-outside-VPN row opens the screen directly while VPN is off',
-    (tester) async {
-      await tester.pumpWidget(settingsHost());
-      expect(
-        find.text('Исключённые приложения используют обычную сеть'),
-        findsOneWidget,
-      );
-      await tester.tap(find.text('Приложения вне VPN'));
-      await settle(tester);
-      expect(find.byType(SplitAppsScreen), findsOneWidget);
-      expect(find.text('Отключить VPN?'), findsNothing);
-    },
-  );
-  testWidgets(
-    'apps-outside-VPN row opens directly while connected and keeps the tunnel up (ADR-187)',
+    'routing opens directly while connected and keeps the tunnel up (ADR-187)',
     (tester) async {
       await tester.runAsync(() => c.connect());
       await tester.pumpWidget(settingsHost());
@@ -389,7 +394,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      await tester.tap(find.text('Приложения вне VPN'));
+      await tester.tap(find.text('Маршрутизация'));
       await settle(tester);
       expect(find.text('Отключить VPN?'), findsNothing);
       expect(find.byType(SplitAppsScreen), findsOneWidget);
@@ -439,7 +444,7 @@ void main() {
       await tester.runAsync(() => c.connect());
       expect(c.hasLease, isTrue);
       await tester.pumpWidget(settingsHost());
-      await tester.tap(find.text('Приложения вне VPN'));
+      await tester.tap(find.text('Маршрутизация'));
       await settle(tester);
       await tester.ensureVisible(find.text('org.example.browser'));
       await tester.tap(find.text('org.example.browser'));
@@ -498,7 +503,7 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await tester.pumpWidget(settingsHost());
-      await tester.tap(find.text('Приложения вне VPN'));
+      await tester.tap(find.text('Маршрутизация'));
       await settle(tester);
       await tester.ensureVisible(find.text('org.example.browser'));
       await tester.tap(find.text('org.example.browser'));
@@ -575,6 +580,48 @@ void main() {
       expect(renewing.handoffs, isEmpty);
       expect(c.hasLease, isTrue);
     });
+
+    test(
+      'native-owned long window never displays a guessed Dart lead',
+      () async {
+        api.grantSeconds = 3600;
+        controller(seconds: 3600);
+        await c.connect();
+        renewing.remaining = 3470000;
+        await c.refresh();
+        expect(c.hasLease, isTrue);
+        expect(renewing.up, isTrue);
+        expect(c.renewLeadMs, isNull);
+        expect(api.renewKeys, isEmpty);
+      },
+    );
+
+    test(
+      'native-owned window takes its reported margin and falls back on hand-off',
+      () async {
+        api.grantSeconds = 3600;
+        controller(seconds: 3600);
+        await c.connect();
+        renewing
+          ..remaining = 3500000
+          ..reportedRenewLeadMs = 600000;
+        await c.refresh();
+        expect(c.renewLeadMs, 600000);
+        expect(api.renewKeys, isEmpty);
+
+        renewing.reportedRenewLeadMs = 3480000;
+        await c.refresh();
+        expect(c.renewLeadMs, 3480000);
+        expect(api.renewKeys, isEmpty);
+
+        // Stop native ownership for this simulated snapshot. Remaining time
+        // is above Dart's threshold; the UI switches to Dart's normal policy.
+        renewing.renewing = false;
+        await c.refresh();
+        expect(c.renewLeadMs, 3480000);
+        expect(api.renewKeys, isEmpty);
+      },
+    );
 
     test('while native renews, Dart only adopts its windows', () async {
       controller();
@@ -2184,7 +2231,7 @@ void main() {
         await ui.connect();
         await ui.refresh();
         expect(ui.phase, ConnectionPhase.connected);
-        expect(ui.detail, 'Связь через VPN подтверждена');
+        expect(ui.detail, 'Туннель VPN активен');
         expect(ui.nativeState, 'connected');
       },
     );
@@ -2248,7 +2295,7 @@ void main() {
         state.traffic = 50000;
         await ui.refresh();
         expect(ui.phase, ConnectionPhase.connected);
-        expect(ui.detail, 'Связь через VPN подтверждена');
+        expect(ui.detail, 'Туннель VPN активен');
       },
     );
 
@@ -2270,7 +2317,7 @@ void main() {
       flaky.fail = false;
       await ui.refresh();
       expect(ui.lastApiError, isNull);
-      expect(ui.detail, 'Связь через VPN подтверждена');
+      expect(ui.detail, 'Туннель VPN активен');
     });
 
     test('a pushed state event updates the status without a poll', () async {
@@ -2310,7 +2357,7 @@ void main() {
         final poll = ui.refresh();
         await Future<void>.delayed(Duration.zero);
         expect(ui.phase, ConnectionPhase.connected);
-        expect(ui.detail, 'Связь через VPN подтверждена');
+        expect(ui.detail, 'Туннель VPN активен');
         held.release();
         await poll;
         expect(ui.phase, ConnectionPhase.connected);
@@ -2390,6 +2437,71 @@ void main() {
         expect(ui.pollingActive, isTrue);
       },
     );
+
+    test('a late list cannot stop the native replacement tunnel', () async {
+      final held = _HeldList(api);
+      final ui = android(on: held);
+      state
+        ..up = true
+        ..heldConnection = connection
+        ..heldGeneration = 1
+        ..remaining = 60000;
+      final stops = state.stops;
+      final pending = ui.refresh();
+      for (var tick = 0; held.holds == 0 && tick < 100; tick++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(held.holds, 1);
+      state.heldConnection = '77777777-7777-4777-8777-777777777777';
+      held.held.complete();
+      await pending;
+      expect(state.up, isTrue);
+      expect(state.stops, stops);
+      expect(api.deletes, 0);
+      expect(ui.error, 'native_state_unknown');
+    });
+
+    test(
+      'an old foreground poll cannot revoke after a background round trip',
+      () async {
+        final held = _HeldGets(api);
+        final ui = android(on: held);
+        await ui.connect();
+        final stops = state.stops;
+        held.hold();
+        final pending = ui.refresh();
+        await held.entered!.future.timeout(const Duration(seconds: 2));
+        ui.appForegroundChanged(false);
+        ui.appForegroundChanged(true);
+        held.failure = const ClientError('window_not_active');
+        held.release();
+        await pending;
+        expect(state.up, isTrue);
+        expect(state.stops, stops);
+        expect(api.deletes, 0);
+      },
+    );
+
+    test('a rejected worker stop never revokes the observed lease', () async {
+      final fence = _FencedStateNative()..restoreActive = false;
+      state = fence;
+      final held = _HeldGets(api);
+      final ui = android(on: held);
+      await ui.connect();
+      final stops = fence.stops;
+      fence.rejectStop = true;
+      held.hold();
+      final pending = ui.refresh();
+      await held.entered!.future.timeout(const Duration(seconds: 2));
+      held.failure = const ClientError('window_not_active');
+      held.release();
+      await pending;
+      expect(fence.deniedStops, 1);
+      expect(fence.up, isTrue);
+      expect(fence.stops, stops);
+      expect(api.deletes, 0);
+      expect(ui.error, 'native_state_unknown');
+    });
 
     test(
       'a tunnel native restored meanwhile is adopted, never stopped',
@@ -2688,6 +2800,21 @@ class StateNative extends HandoverNative implements NativeStateSource {
   );
 }
 
+class _FencedStateNative extends StateNative implements ReconcileStopHost {
+  bool rejectStop = false;
+  int deniedStops = 0;
+
+  @override
+  Future<bool> stopIfSnapshot(NativeSnapshot expected) async {
+    if (rejectStop) {
+      deniedStops++;
+      return false;
+    }
+    await disconnect();
+    return true;
+  }
+}
+
 /// TEST ONLY: fails the connection GET with a transient network error while [fail] is set.
 class _FlakyGets implements TunnelApi {
   _FlakyGets(this.inner);
@@ -2733,7 +2860,13 @@ class _HeldGets implements TunnelApi {
   _HeldGets(this.inner);
   final WindowsApi inner;
   Completer<void>? held;
-  void hold() => held = Completer<void>();
+  Completer<void>? entered;
+  ClientError? failure;
+  void hold() {
+    held = Completer<void>();
+    entered = Completer<void>();
+  }
+
   void release() => held?.complete();
   @override
   Future<Map<String, dynamic>> call(
@@ -2745,7 +2878,9 @@ class _HeldGets implements TunnelApi {
     if (gate != null &&
         method == 'GET' &&
         path == '${WindowConnectionController.root}/$connection') {
+      if (entered?.isCompleted == false) entered!.complete();
       await gate.future;
+      if (failure != null) throw failure!;
     }
     return inner.call(method, path, body);
   }

@@ -1,0 +1,48 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="192dp" android:height="104dp"
+    android:viewportWidth="192" android:viewportHeight="104">
+    <!-- Back half of the orbit, then an opaque sphere with a grazing rim light. -->
+    <path android:strokeWidth="0.8" android:strokeColor="#857F669F"
+        android:pathData="M22.589,86.232 A81,23.5 -25 0,1 169.411,17.768" />
+    <path android:pathData="M56.5,52a39.5,39.5 0,1 1,79,0a39.5,39.5 0,1 1,-79,0">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="84" android:centerY="63"
+                android:gradientRadius="56">
+                <item android:offset="0" android:color="#211931" />
+                <item android:offset="0.49" android:color="#2A203A" />
+                <item android:offset="0.80" android:color="#344560" />
+                <item android:offset="0.93" android:color="#344560" />
+                <item android:offset="1" android:color="#91E6FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M96,41L105,44.5V52Q105,58 96,63Q87,58 87,52V44.5ZM92,51L95,54L101,48" android:strokeColor="#F9EFFF"
+        android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    <!-- Front arc above the sphere. The illuminated bead follows this exact ellipse. -->
+    <path android:pathData="M22.589,86.232 A81,23.5 -25 1,0 166.571,14.59"
+        android:strokeColor="#1275E2EC" android:strokeWidth="7" android:strokeLineCap="round" />
+    <path android:pathData="M22.589,86.232 A81,23.5 -25 1,0 166.571,14.59"
+        android:strokeColor="#2775E2EC" android:strokeWidth="3" android:strokeLineCap="round" />
+    <path android:pathData="M22.589,86.232 A81,23.5 -25 1,0 166.571,14.59"
+        android:strokeWidth="1.15" android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient android:startX="22" android:startY="86" android:endX="167" android:endY="15"
+                android:startColor="#C5A2E0" android:centerColor="#F4E7FF" android:endColor="#75E2EC" />
+        </aapt:attr>
+    </path>
+    <group android:name="bead" android:translateX="166.571" android:translateY="14.59">
+        <path android:pathData="M-14,0a14,14 0,1 1,28,0a14,14 0,1 1,-28,0">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="radial" android:centerX="0" android:centerY="0"
+                    android:gradientRadius="14" android:startColor="#CD75E2EC" android:endColor="#0075E2EC" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M-8,0a8,8 0,1 1,16,0a8,8 0,1 1,-16,0"
+            android:strokeColor="#AA75E2EC" android:strokeWidth="0.65" />
+        <path android:pathData="M-4.6,0a4.6,4.6 0,1 1,9.2,0a4.6,4.6 0,1 1,-9.2,0"
+            android:fillColor="#75E2EC" />
+        <path android:pathData="M-2.7,-1.2a1.6,1.6 0,1 1,3.2,0a1.6,1.6 0,1 1,-3.2,0"
+            android:fillColor="#FFFFFF" />
+    </group>
+</vector>

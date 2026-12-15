@@ -271,35 +271,66 @@ class ConnectionController extends ChangeNotifier {
 
   /// ADR-102: measured round trip per node id; null = no answer, absent = not measured.
   final Map<String, int?> latencyMs = {};
-  bool latencyMeasuring = false;
+  Future<void>? _latencyWork;
+  List<NodeOption>? _latencyCatalog;
+  bool get latencyMeasuring => _latencyWork != null;
   LatencyMeter latencyMeter = const UdpLatencyMeter();
 
-  /// Measures every node that runs a latency echo, in parallel. Never blocks connecting.
-  Future<void> measureLatency() async {
-    if (latencyMeasuring || _disposed) return;
+  /// Measures advertised echoes in parallel without blocking connection work.
+  /// A tap shares an active pass for the same catalog, never its stale results.
+  Future<void> measureLatency() {
+    if (_disposed) return Future.value();
+    final pending = _latencyWork;
+    if (pending != null) {
+      return identical(_latencyCatalog, nodes)
+          ? pending
+          : pending.then((_) => measureLatency());
+    }
     final targets = [
       for (final node in nodes)
         if (node.probeHost != null && node.probePort != null) node,
     ];
-    latencyMs.removeWhere((id, _) => !nodes.any((n) => n.id == id));
-    if (targets.isEmpty) return;
-    latencyMeasuring = true;
+    latencyMs.removeWhere((id, _) => !targets.any((n) => n.id == id));
+    if (targets.isEmpty) return Future.value();
+    _latencyCatalog = nodes;
+    final work =
+        Future<void>.microtask(() async {
+          final results = await Future.wait(
+            targets.map((node) async {
+              try {
+                return await latencyMeter.measure(
+                  node.probeHost!,
+                  node.probePort!,
+                );
+              } catch (_) {
+                return null;
+              }
+            }),
+          );
+          if (_disposed) return;
+          for (var i = 0; i < targets.length; i++) {
+            // A catalog refresh can overlap the echo. A reused ID must never
+            // inherit an old endpoint's ping in the picker (ADR-211).
+            final target = targets[i];
+            if (nodes.any(
+              (n) =>
+                  n.id == target.id &&
+                  n.probeHost == target.probeHost &&
+                  n.probePort == target.probePort,
+            )) {
+              latencyMs[target.id] = results[i];
+            } else {
+              latencyMs.remove(target.id);
+            }
+          }
+        }).whenComplete(() {
+          _latencyWork = null;
+          _latencyCatalog = null;
+          _emit();
+        });
+    _latencyWork = work;
     _emit();
-    try {
-      final results = await Future.wait(
-        targets.map(
-          (node) => latencyMeter
-              .measure(node.probeHost!, node.probePort!)
-              .catchError((Object _) => null),
-        ),
-      );
-      for (var i = 0; i < targets.length; i++) {
-        latencyMs[targets[i].id] = results[i];
-      }
-    } finally {
-      latencyMeasuring = false;
-      _emit();
-    }
+    return work;
   }
 
   String? selectedNode;

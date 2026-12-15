@@ -42,8 +42,15 @@ void main() {
         'Следующее продление через 10 мин',
       );
     });
-    test('renewal under way, window over, or unknown', () {
-      expect(renewalStatusText(50000, 55000), 'Идёт продление окна');
+    test('a 3600 s native window can still be 47 minutes from its timer', () {
+      expect(
+        renewalStatusText(3470000, 600000),
+        'Следующее продление через 47 мин 50 с',
+      );
+      expect(renewalStatusText(3470000, null), isNull);
+    });
+    test('window due, over, or unknown never asserts a request is live', () {
+      expect(renewalStatusText(50000, 55000), 'Ожидает продления окна');
       expect(renewalStatusText(0, 55000), isNull);
       expect(renewalStatusText(95000, 55000, elapsedMs: 96000), isNull);
       expect(renewalStatusText(null, 55000), isNull);

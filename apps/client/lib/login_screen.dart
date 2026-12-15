@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'api.dart';
 import 'auth_replay_probe.dart';
@@ -12,6 +13,9 @@ import 'ui/motion.dart';
 import 'ui/tokens.dart';
 
 enum _LoginMode { welcome, telegram, code }
+
+const _telegramCodeLength = 8;
+final _telegramCodePattern = RegExp(r'^[0-9]{8}$');
 
 /// Welcome → Telegram sign-in or a one-time device code (ADR-093).
 /// The request logic is unchanged; only the layout is split into steps.
@@ -37,6 +41,7 @@ class _LoginScreenState extends State<LoginScreen> {
   bool working = false;
   bool accepted = false;
   bool restoringChallenge = true;
+  int _rejectionRevision = 0;
   String? error;
 
   @override
@@ -143,13 +148,29 @@ class _LoginScreenState extends State<LoginScreen> {
   });
 
   Future<void> _verify() => perform(() async {
+    final enteredCode = code.text;
+    if (!_telegramCodePattern.hasMatch(enteredCode) || challenge == null)
+      return;
     final dialogContext = context;
     final request = <String, dynamic>{
       'request_id': challenge!['request_id'],
       'verifier': challenge!['verifier'],
-      'code': code.text.trim(),
+      'code': enteredCode,
     };
-    final value = await widget.api.call('POST', '/api/v1/auth/verify', request);
+    final Map<String, dynamic> value;
+    try {
+      value = await widget.api.call('POST', '/api/v1/auth/verify', request);
+    } on ClientError catch (failure) {
+      if (failure.code != 'invalid_login') rethrow;
+      // Do not distinguish a wrong code from an expired or consumed attempt.
+      if (mounted) {
+        setState(() {
+          error = 'Код не принят. Проверьте его или запросите новый.';
+          if (code.text == enteredCode) _rejectionRevision++;
+        });
+      }
+      return;
+    }
     final probeResult = i026DuplicateOtpProbeEnabled
         ? await probeDuplicateOtpReplay(widget.api, request, value)
         : null;
@@ -226,6 +247,7 @@ class _LoginScreenState extends State<LoginScreen> {
     final text = Theme.of(context).textTheme;
     return [
       OrbitBlob(
+        artworkPalette: OrbitState.connected,
         height: 260,
         child: Text(
           'Добро\nпожаловать',
@@ -352,18 +374,20 @@ class _LoginScreenState extends State<LoginScreen> {
         ),
       ),
       const SizedBox(height: 24),
-      TextField(
+      _TelegramCodeField(
         controller: code,
-        obscureText: true,
-        autocorrect: false,
-        enableSuggestions: false,
-        maxLength: 128,
-        decoration: const InputDecoration(labelText: 'Код из Telegram'),
+        rejectionRevision: _rejectionRevision,
       ),
       const SizedBox(height: 8),
       ..._errorSlot(),
-      FilledButton(
-        onPressed: working ? null : _verify,
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: code,
+        builder: (context, value, child) => FilledButton(
+          onPressed: working || !_telegramCodePattern.hasMatch(value.text)
+              ? null
+              : _verify,
+          child: child,
+        ),
         child: const Text('Подтвердить вход'),
       ),
       const SizedBox(height: 16),
@@ -453,4 +477,245 @@ class _LoginScreenState extends State<LoginScreen> {
       const SizedBox(height: 16),
     ],
   ];
+}
+
+/// A single real editable owns focus, input, selection, and the paste menu.
+/// The boxes only paint fill/selection state; they never contain the digits.
+class _TelegramCodeField extends StatefulWidget {
+  const _TelegramCodeField({
+    required this.controller,
+    required this.rejectionRevision,
+  });
+
+  final TextEditingController controller;
+  final int rejectionRevision;
+
+  @override
+  State<_TelegramCodeField> createState() => _TelegramCodeFieldState();
+}
+
+class _TelegramCodeFieldState extends State<_TelegramCodeField>
+    with SingleTickerProviderStateMixin {
+  final _focus = FocusNode();
+  late final _rejection = AnimationController(
+    vsync: this,
+    value: 1,
+    duration: const Duration(milliseconds: 320),
+  );
+  bool _motionAllowed = false;
+  static const _label = 'Код из Telegram';
+  static const _mask = '•';
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _motionAllowed =
+        !OrbitMotion.reduced(context) && TickerMode.valuesOf(context).enabled;
+    if (!_motionAllowed && _rejection.isAnimating) _rejection.value = 1;
+  }
+
+  @override
+  void didUpdateWidget(_TelegramCodeField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_motionAllowed &&
+        oldWidget.rejectionRevision != widget.rejectionRevision) {
+      _rejection.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _rejection.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final textStyle = theme.textTheme.bodyMedium!.copyWith(
+      color: Colors.transparent,
+      fontSize: 14,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ExcludeSemantics(child: Text(_label, style: theme.textTheme.bodySmall)),
+        const SizedBox(height: 8),
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const gap = 4.0;
+              final width =
+                  (constraints.maxWidth - (_telegramCodeLength - 1) * gap) /
+                  _telegramCodeLength;
+              final glyph = TextPainter(
+                text: TextSpan(text: _mask, style: textStyle),
+                textDirection: TextDirection.ltr,
+                textScaler: MediaQuery.textScalerOf(context),
+              )..layout();
+              final pitch = width + gap;
+              final spacing = (pitch - glyph.width)
+                  .clamp(0.0, double.infinity)
+                  .toDouble();
+              glyph.dispose();
+              return SizedBox(
+                height: 52,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: ExcludeSemantics(
+                        child: IgnorePointer(
+                          child: ListenableBuilder(
+                            listenable: Listenable.merge([
+                              _focus,
+                              widget.controller,
+                            ]),
+                            builder: (context, _) {
+                              final value = widget.controller.value;
+                              final cursor =
+                                  (value.selection.isValid
+                                          ? value.selection.extentOffset
+                                          : value.text.length)
+                                      .clamp(0, _telegramCodeLength - 1);
+                              return Row(
+                                children: [
+                                  for (
+                                    var index = 0;
+                                    index < _telegramCodeLength;
+                                    index++
+                                  ) ...[
+                                    if (index != 0) const SizedBox(width: gap),
+                                    Expanded(
+                                      child: AnimatedContainer(
+                                        key: ValueKey(
+                                          'telegram-code-box-$index',
+                                        ),
+                                        duration: OrbitMotion.of(
+                                          context,
+                                          const Duration(milliseconds: 120),
+                                        ),
+                                        curve: Curves.easeOutCubic,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color:
+                                              _focus.hasFocus && cursor == index
+                                              ? Color.alphaBlend(
+                                                  theme.colorScheme.primary
+                                                      .withValues(alpha: .10),
+                                                  theme.colorScheme.surface,
+                                                )
+                                              : theme.colorScheme.surface,
+                                          borderRadius: BorderRadius.circular(
+                                            9,
+                                          ),
+                                          border: Border.all(
+                                            color:
+                                                _focus.hasFocus &&
+                                                    cursor == index
+                                                ? theme.colorScheme.primary
+                                                : theme.colorScheme.outline,
+                                            width:
+                                                _focus.hasFocus &&
+                                                    cursor == index
+                                                ? 2
+                                                : 1,
+                                          ),
+                                        ),
+                                        child: index < value.text.length
+                                            ? Icon(
+                                                Icons.circle,
+                                                size: 8,
+                                                color:
+                                                    theme.colorScheme.onSurface,
+                                              )
+                                            : null,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: TextField(
+                        key: const Key('telegram-code-field'),
+                        controller: widget.controller,
+                        focusNode: _focus,
+                        obscureText: true,
+                        obscuringCharacter: _mask,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        showCursor: false,
+                        onChanged: (_) {
+                          if (_rejection.isAnimating) _rejection.value = 1;
+                        },
+                        style: textStyle.copyWith(letterSpacing: spacing),
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.allow(RegExp(r'[0-9]')),
+                          LengthLimitingTextInputFormatter(
+                            _telegramCodeLength,
+                            maxLengthEnforcement: MaxLengthEnforcement.enforced,
+                          ),
+                        ],
+                        decoration: const InputDecoration(
+                          labelText: _label,
+                          floatingLabelBehavior: FloatingLabelBehavior.never,
+                          labelStyle: TextStyle(color: Colors.transparent),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          filled: false,
+                          isDense: true,
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: ExcludeSemantics(
+                          child: AnimatedBuilder(
+                            animation: _rejection,
+                            builder: (context, _) {
+                              final time = _rejection.value;
+                              if (time == 0 || time == 1) {
+                                return const SizedBox.expand();
+                              }
+                              const peak = .24;
+                              final strength = time < peak
+                                  ? time / peak
+                                  : Curves.easeOut.transform(
+                                      (1 - time) / (1 - peak),
+                                    );
+                              return DecoratedBox(
+                                key: const Key('telegram-code-rejection-pulse'),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: theme.colorScheme.error.withValues(
+                                      alpha: .72 * strength,
+                                    ),
+                                    width: 1.5,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
 }

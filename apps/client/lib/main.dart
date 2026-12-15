@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -8,6 +10,7 @@ import 'app_update.dart';
 import 'update_ui.dart';
 import 'connection.dart';
 import 'home_screen.dart';
+import 'home_widget_location.dart';
 import 'login_screen.dart';
 import 'native_tunnel.dart';
 import 'quota_screen.dart';
@@ -15,11 +18,15 @@ import 'orbit_theme.dart';
 import 'orbit_widgets.dart';
 import 'platform_info.dart';
 import 'profile_screen.dart';
+import 'quick_tile.dart';
 import 'session_store.dart';
 import 'settings_screen.dart';
+import 'traffic_rate_card.dart';
 import 'ui/components.dart';
 import 'ui/glass_nav.dart';
 import 'ui/motion.dart';
+import 'ui/soft_orbit_launch.dart';
+import 'vpn_profiles.dart';
 import 'window_connection.dart';
 import 'always_on_recovery.dart';
 export 'home_screen.dart' show ConnectionScreen;
@@ -55,7 +62,10 @@ void main() {
             : const [],
       ),
       // Window-tunnel builds (the signed beta) are Android too: only Windows lacks the updater.
-      updates: isWindowsClient ? null : const PlatformUpdateNative(),
+      updates:
+          isWindowsClient || const bool.fromEnvironment('VPN_DOMAIN_PREVIEW')
+          ? null
+          : const PlatformUpdateNative(),
     ),
   );
 }
@@ -83,11 +93,20 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
   ThemeMode theme = ThemeMode.dark;
   int tab = 0;
   bool restoring = false;
+  QuickTileBridge? _tile;
+  HomeWidgetLocation? _widgetLocation;
   static const windows = bool.fromEnvironment('VPN_WINDOW_TUNNELS');
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid) {
+      _tile = QuickTileBridge(
+        () => mounted && !showLogin && widget.api?.authenticated == true
+            ? connection
+            : null,
+      )..attach();
+    }
     if (widget.api?.store != null) {
       restoring = true;
       unawaited(restore());
@@ -150,7 +169,7 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
         try {
           await widget.api!.restoreSession();
           _sessionKept = false;
-          if (mounted && widget.api!.authenticated) signedIn();
+          if (mounted && widget.api!.authenticated) signedIn(restored: true);
           return;
         } catch (e) {
           if (e is ClientError && e.code == 'session_expired') rethrow;
@@ -206,7 +225,7 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
     }
   }
 
-  void signedIn() {
+  void signedIn({bool restored = false}) {
     unawaited(_loadRole());
     final value =
         connection ??
@@ -220,6 +239,7 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
             : ConnectionController(widget.api!, widget.native));
     if (value is WindowConnectionController) {
       value.onAuthenticatedSessionChanged();
+      if (Platform.isAndroid) _widgetLocation ??= HomeWidgetLocation(value);
     }
     setState(() {
       connection = value;
@@ -228,7 +248,7 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
     });
     if (value is WindowConnectionController &&
         widget.native is NodePreferenceStore) {
-      unawaited(_initializeWindowController(value));
+      unawaited(_initializeWindowController(value, restored));
     } else {
       value.startPolling();
       unawaited(value.refresh());
@@ -239,6 +259,7 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
 
   Future<void> _initializeWindowController(
     WindowConnectionController value,
+    bool restored,
   ) async {
     await value.refreshNodes();
     if (!mounted || showLogin || !identical(connection, value)) return;
@@ -250,6 +271,9 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
     } catch (_) {
       // Node selection remains manual if the local preference cannot be read.
     }
+    if (!mounted || showLogin || !identical(connection, value)) return;
+    // A cold tile tap may resume the saved session, never a later manual login.
+    if (restored) await _tile?.take();
     if (!mounted || showLogin || !identical(connection, value)) return;
     value.startPolling();
     unawaited(value.refresh());
@@ -344,6 +368,8 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _tile?.dispose();
+    _widgetLocation?.dispose();
     connection?.dispose();
     _updates?.bannerOffer.dispose();
     _updates?.download.dispose();
@@ -419,7 +445,16 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
     return KeyedSubtree(
       key: ValueKey('tab-$tab'),
       child: switch (tab) {
-        1 => QuotaScreen(controller: connection!.quota, embedded: true),
+        1 => QuotaScreen(
+          controller: connection!.quota,
+          embedded: true,
+          trafficRateCard:
+              !isWindowsClient &&
+                  defaultTargetPlatform == TargetPlatform.android &&
+                  widget.native is PlatformTunnel
+              ? TrafficRateCard(connection: connection!)
+              : null,
+        ),
         2 => ProfileScreen(
           onSignOut: signOut,
           onDeleteAccount: deleteAccount,
@@ -431,6 +466,12 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
           controller: connection!,
           onSignOut: signOut,
           onOpenTraffic: () => _selectTab(1),
+          profiles:
+              !isWindowsClient &&
+                  defaultTargetPlatform == TargetPlatform.android &&
+                  widget.native is PlatformTunnel
+              ? const PlatformVpnProfiles()
+              : null,
         ),
       },
     );
@@ -462,7 +503,11 @@ class _VpnAppState extends State<VpnApp> with WidgetsBindingObserver {
           statusBarIconBrightness: icons,
           statusBarBrightness: dark ? Brightness.dark : Brightness.light,
         ),
-        child: child ?? const SizedBox.shrink(),
+        child: child == null
+            ? const SizedBox.shrink()
+            : widget.api == null
+            ? child // Do not cover the explicit build configuration error.
+            : SoftOrbitLaunch(child: child),
       );
     },
     home: Builder(

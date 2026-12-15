@@ -1,0 +1,39 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_card" android:layout_width="match_parent"
+    android:layout_height="match_parent" android:background="@drawable/widget_orbit_surface">
+    <!-- A purely decorative image. The card, not the image, owns input and accessibility. -->
+    <ImageView android:id="@+id/widget_power"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:layout_marginTop="17dp" android:layout_marginBottom="35dp"
+        android:scaleType="fitCenter" android:src="@drawable/widget_eclipse_off"
+        android:clickable="false" android:focusable="false" android:importantForAccessibility="no" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="20dp"
+        android:layout_marginTop="8dp" android:layout_marginLeft="10dp"
+        android:layout_marginRight="8dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="25dp" android:layout_height="19dp"
+            android:src="@drawable/widget_eclipse_mark" android:importantForAccessibility="no" />
+        <TextView android:layout_width="wrap_content" android:layout_height="match_parent"
+            android:layout_marginLeft="5dp" android:gravity="center_vertical"
+            android:fontFamily="sans-serif-medium" android:includeFontPadding="false"
+            android:text="@string/widget_brand" android:textColor="#EDE5FA" android:textSize="10sp"
+            android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp"
+            android:autoSizeMaxTextSize="12sp" android:maxLines="1" android:ellipsize="end" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_gravity="bottom" android:layout_marginLeft="12dp"
+        android:layout_marginRight="8dp" android:layout_marginBottom="8dp" android:orientation="vertical">
+        <TextView android:id="@+id/widget_status"
+            android:layout_width="match_parent" android:layout_height="20dp"
+            android:text="@string/widget_status" android:fontFamily="sans-serif" android:textStyle="bold"
+            android:includeFontPadding="false" android:gravity="center_vertical"
+            android:textColor="#F5EFFF" android:textSize="11sp" android:autoSizeTextType="uniform"
+            android:autoSizeMinTextSize="9sp" android:autoSizeMaxTextSize="15sp"
+            android:maxLines="1" android:ellipsize="end" />
+        <TextView android:id="@+id/eclipse_hint"
+            android:layout_width="match_parent" android:layout_height="15dp"
+            android:text="@string/widget_connect" android:textColor="#CEBFD9"
+            android:includeFontPadding="false" android:gravity="center_vertical" android:textSize="10sp"
+            android:autoSizeTextType="uniform" android:autoSizeMinTextSize="9sp"
+            android:autoSizeMaxTextSize="11sp" android:maxLines="1" android:ellipsize="end" />
+    </LinearLayout>
+</FrameLayout>

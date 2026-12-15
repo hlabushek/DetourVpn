@@ -1,0 +1,139 @@
+--- a/experimental/libbox/service.go
++++ b/experimental/libbox/service.go
+@@ -3,12 +3,10 @@
+ import (
+ 	"context"
+ 	"net/netip"
+-	"os"
+ 	"runtime"
+ 	runtimeDebug "runtime/debug"
+ 	"sync"
+ 	"syscall"
+-	"time"
+ 
+ 	"github.com/sagernet/sing-box"
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -35,6 +33,7 @@
+ 	cancel                context.CancelFunc
+ 	urlTestHistoryStorage adapter.URLTestHistoryStorage
+ 	instance              *box.Box
++	boundedClose          boundedBoxCloser
+ 	clashServer           adapter.ClashServer
+ 	pauseManager          pause.Manager
+ 
+@@ -93,21 +92,11 @@
+ }
+ 
+ func (s *BoxService) Close() error {
+-	s.cancel()
+-	s.urlTestHistoryStorage.Close()
+-	var err error
+-	done := make(chan struct{})
+-	go func() {
+-		err = s.instance.Close()
+-		close(done)
+-	}()
+-	select {
+-	case <-done:
+-		return err
+-	case <-time.After(C.FatalStopTimeout):
+-		os.Exit(1)
+-		return nil
+-	}
++	return s.boundedClose.wait(C.FatalStopTimeout, func() error {
++		s.cancel()
++		s.urlTestHistoryStorage.Close()
++		return s.instance.Close()
++	})
+ }
+ 
+ func (s *BoxService) NeedWIFIState() bool {
+--- /dev/null
++++ b/experimental/libbox/bounded_box_close.go
+@@ -0,0 +1,40 @@
++package libbox
++
++import (
++	"errors"
++	"sync"
++	"time"
++)
++
++var errBoxClosePending = errors.New("libbox shutdown is not confirmed")
++
++// One close operation per native instance. A caller may time out, but can
++// never start another close or mistake an early ErrClosed for completion.
++type boundedBoxCloser struct {
++	once    sync.Once
++	done    chan struct{}
++	outcome error
++}
++
++func (c *boundedBoxCloser) wait(budget time.Duration, closeInstance func() error) error {
++	c.once.Do(func() {
++		c.done = make(chan struct{})
++		go func() {
++			c.outcome = closeInstance()
++			close(c.done)
++		}()
++	})
++	select {
++	case <-c.done:
++		return c.outcome
++	default:
++	}
++	timer := time.NewTimer(budget)
++	defer timer.Stop()
++	select {
++	case <-c.done:
++		return c.outcome
++	case <-timer.C:
++		return errBoxClosePending
++	}
++}
+--- /dev/null
++++ b/experimental/libbox/bounded_box_close_test.go
+@@ -0,0 +1,43 @@
++package libbox
++
++import (
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestBoundedCloseDoesNotRestartAfterTimeout(t *testing.T) {
++	var c boundedBoxCloser
++	var calls atomic.Int32
++	gate := make(chan struct{})
++	closeNative := func() error {
++		calls.Add(1)
++		<-gate
++		return nil
++	}
++	if err := c.wait(time.Millisecond, closeNative); !errors.Is(err, errBoxClosePending) {
++		t.Fatalf("first: %v", err)
++	}
++	if err := c.wait(time.Millisecond, closeNative); !errors.Is(err, errBoxClosePending) {
++		t.Fatalf("second: %v", err)
++	}
++	close(gate)
++	if err := c.wait(time.Second, closeNative); err != nil {
++		t.Fatalf("completion: %v", err)
++	}
++	if calls.Load() != 1 {
++		t.Fatalf("unexpected close calls: %d", calls.Load())
++	}
++}
++
++func TestBoundedClosePreservesTerminalFailure(t *testing.T) {
++	var c boundedBoxCloser
++	simulated := errors.New("synthetic native teardown failed")
++	if err := c.wait(time.Second, func() error { return simulated }); !errors.Is(err, simulated) {
++		t.Fatal(err)
++	}
++	if err := c.wait(time.Second, func() error { t.Fatal("retried uncertain close"); return nil }); !errors.Is(err, simulated) {
++		t.Fatal(err)
++	}
++}

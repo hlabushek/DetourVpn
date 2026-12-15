@@ -1,0 +1,19 @@
+<animated-selector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <!-- Both resting states are truthful even when the launcher skips the transition. -->
+    <item android:id="@+id/eclipse_before" android:state_enabled="false"
+        android:drawable="@drawable/widget_eclipse_on" />
+    <item android:id="@+id/eclipse_after" android:state_enabled="true"
+        android:drawable="@drawable/widget_eclipse_on" />
+    <transition android:fromId="@id/eclipse_before" android:toId="@id/eclipse_after">
+        <animated-vector android:drawable="@drawable/widget_eclipse_on">
+            <target android:name="bead">
+                <aapt:attr name="android:animation">
+                    <objectAnimator android:duration="540" android:interpolator="@android:interpolator/fast_out_slow_in"
+                        android:propertyXName="translateX" android:propertyYName="translateY"
+                        android:pathData="M26.258,89.912 A81,23.5 -25 0,0 166.571,14.59" />
+                </aapt:attr>
+            </target>
+        </animated-vector>
+    </transition>
+</animated-selector>

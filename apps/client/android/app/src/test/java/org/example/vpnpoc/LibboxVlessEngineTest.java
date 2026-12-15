@@ -14,7 +14,11 @@ import org.junit.Test;
 /** TEST ONLY: ADR-114 libbox probe with fake checkers. No engine, tunnel or network is used. */
 public class LibboxVlessEngineTest {
     @Test
-    public void unitTestJvmHasNoLibboxBinding() {
+    public void libboxJavaBindingMatchesVariant() {
+        if (Boolean.getBoolean("detour.domainLab.expected")) {
+            org.junit.Assert.assertNotNull(LibboxVlessEngine.reflectiveChecker());
+            return;
+        }
         assertNull(LibboxVlessEngine.reflectiveChecker());
         VlessEngineCapability capability = LibboxVlessEngine.INSTANCE.probe();
         assertFalse(capability.available);

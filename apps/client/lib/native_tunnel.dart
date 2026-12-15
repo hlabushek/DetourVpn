@@ -26,14 +26,17 @@ class NativeSnapshot {
     required this.up,
     required this.network,
     required this.handshakeAge,
+    this.handshakeAgeMs,
     required this.remainingMs,
     this.trafficBytes,
     this.receivedBytes,
     this.reason = '',
     this.nativeRenewal = false,
+    this.nativeRenewLeadMs,
     this.handshakeSeen = false,
     this.connectionId,
     this.windowGeneration,
+    this.processGeneration,
     this.restoreActive = false,
     this.networkChangeAgeMs,
     this.desiredConnected = false,
@@ -91,12 +94,19 @@ class NativeSnapshot {
   final String? connectionId;
   final int? windowGeneration;
 
+  /// Native worker ownership token; never used as a lease or persisted.
+  final int? processGeneration;
+
   /// Task 7: the native side saw a handshake since the last connect, even while Dart slept.
   /// Kept after the tunnel stops. Older native builds do not send it (false).
   final bool handshakeSeen;
   final bool up;
   final bool network;
   final int handshakeAge;
+
+  /// Android samples this age and networkChangeAgeMs on the same monotonic clock.
+  /// A negative value means unknown; null means that native has no millisecond field.
+  final int? handshakeAgeMs;
   final int remainingMs;
 
   /// Approximate native transfer; never a quota meter or settlement evidence.
@@ -108,15 +118,19 @@ class NativeSnapshot {
 
   /// ADR-097: the OS-level VPN process renews the window itself; Dart only observes.
   final bool nativeRenewal;
-  bool get confirmed =>
-      up &&
-      network &&
-      handshakeAge >= 0 &&
-      handshakeAge <= 60 &&
-      // ADR-122: a handshake from before the last network change does not prove the new path.
-      (networkChangeAgeMs == null ||
-          handshakeAge * 1000 < networkChangeAgeMs!) &&
-      remainingMs > 0;
+
+  /// Native time-based renewal margin for display only. Never decides when Dart renews.
+  final int? nativeRenewLeadMs;
+  bool get confirmed {
+    final age = handshakeAgeMs ?? (handshakeAge * 1000);
+    return up &&
+        network &&
+        age >= 0 &&
+        age <= 60000 &&
+        // ADR-122: a handshake from before the last network change does not prove the new path.
+        (networkChangeAgeMs == null || age < networkChangeAgeMs!) &&
+        remainingMs > 0;
+  }
 }
 
 /// Tracks recent inbound progress without treating outbound-only traffic as
@@ -311,6 +325,10 @@ abstract interface class NativeStateSource {
   Stream<NativeStateEvent> stateEvents();
 }
 
+abstract interface class ReconcileStopHost {
+  Future<bool> stopIfSnapshot(NativeSnapshot expected);
+}
+
 abstract interface class NativeTunnel {
   Future<bool> permission();
   Future<String> publicKey();
@@ -369,7 +387,8 @@ class PlatformTunnel
         UserIntentHost,
         VlessNative,
         ConnectedSinceStore,
-        NativeStateSource {
+        NativeStateSource,
+        ReconcileStopHost {
   static const channel = MethodChannel('project.vpn/tunnel.v1');
   static const stateChannel = EventChannel('project.vpn/state.v1');
 
@@ -480,13 +499,32 @@ class PlatformTunnel
       });
   @override
   Future<void> disconnect() => channel.invokeMethod<void>('disconnect');
+
+  @override
+  Future<bool> stopIfSnapshot(NativeSnapshot expected) async {
+    if (expected.processGeneration == null) return false;
+    return await channel.invokeMethod<bool>('stopIfSnapshot', {
+          'processGeneration': expected.processGeneration,
+          'up': expected.up,
+          'connection': expected.connectionId,
+          'windowGeneration': expected.windowGeneration,
+          'restoreActive': expected.restoreActive,
+        }) ??
+        false;
+  }
+
   @override
   Future<NativeSnapshot> snapshot() async {
     final value = (await channel.invokeMapMethod<String, Object?>('snapshot'))!;
+    final renewalLead = value['nativeRenewLeadMs'];
+    final preciseHandshakeAge = value['handshakeAgeMs'];
     return NativeSnapshot(
       up: value['up'] as bool,
       network: value['network'] as bool,
       handshakeAge: value['handshakeAge'] as int,
+      handshakeAgeMs: value.containsKey('handshakeAgeMs')
+          ? (preciseHandshakeAge is int ? preciseHandshakeAge : -1)
+          : null,
       remainingMs: value['remainingMs'] as int,
       trafficBytes:
           value['trafficBytes'] is int && (value['trafficBytes'] as int) >= 0
@@ -498,6 +536,10 @@ class PlatformTunnel
           : null,
       reason: value['reason'] as String,
       nativeRenewal: value['nativeRenewal'] == true,
+      nativeRenewLeadMs:
+          renewalLead is int && renewalLead > 0 && renewalLead <= 3600000
+          ? renewalLead
+          : null,
       handshakeSeen: value['handshakeSeen'] == true,
       connectionId: value['connection'] is String
           ? value['connection'] as String
@@ -506,6 +548,9 @@ class PlatformTunnel
           value['windowGeneration'] is int &&
               (value['windowGeneration'] as int) >= 1
           ? value['windowGeneration'] as int
+          : null,
+      processGeneration: value['processGeneration'] is int
+          ? value['processGeneration'] as int
           : null,
       restoreActive: value['restoreActive'] == true,
       networkChangeAgeMs:

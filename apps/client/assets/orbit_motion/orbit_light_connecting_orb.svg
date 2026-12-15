@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="206" height="206" viewBox="0 0 206 206">
+  <defs>
+    <radialGradient id="gem" cx="0.54" cy="0.59" r="0.56">
+      <stop offset="0.0000" stop-color="#a374cc" stop-opacity="1" />
+      <stop offset="0.2500" stop-color="#b78add" stop-opacity="1" />
+      <stop offset="0.5000" stop-color="#d4acf4" stop-opacity="1" />
+      <stop offset="0.7500" stop-color="#eac4fd" stop-opacity="1" />
+      <stop offset="1.0000" stop-color="#fbf2ff" stop-opacity="1" />
+    </radialGradient>
+    <radialGradient id="light" cx="0.29" cy="0.21" r="0.56">
+      <stop offset="0.0000" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="0.5000" stop-color="#f9ecff" stop-opacity="0.6701230223067765" />
+      <stop offset="1.0000" stop-color="#e7bdff" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="blue" cx="0" cy="0.76" r="0.62">
+      <stop offset="0.0000" stop-color="#cab0ff" stop-opacity="1" />
+      <stop offset="1.0000" stop-color="#d7bbff" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="aura" r=".5">
+      <stop offset="0.00000" stop-color="#c293f0" stop-opacity="0.65250" />
+      <stop offset="0.47573" stop-color="#c293f0" stop-opacity="0.65250" />
+      <stop offset="0.52427" stop-color="#c293f0" stop-opacity="0.45240" />
+      <stop offset="0.62136" stop-color="#c293f0" stop-opacity="0.22620" />
+      <stop offset="0.75728" stop-color="#c293f0" stop-opacity="0.06960" />
+      <stop offset="0.89320" stop-color="#c293f0" stop-opacity="0.01044" />
+      <stop offset="1.00000" stop-color="#c293f0" stop-opacity="0.00000" />
+    </radialGradient>
+  </defs>
+  <g transform="translate(-735 -335)">
+    <g id="orb">
+      <circle cx="838" cy="438" r="103" fill="url(#aura)" />
+      <circle cx="838" cy="438" r="49" fill="url(#gem)" />
+      <circle cx="838" cy="438" r="49" fill="url(#blue)" />
+      <circle cx="838" cy="438" r="49" fill="url(#light)" />
+    </g>
+  </g>
+</svg>

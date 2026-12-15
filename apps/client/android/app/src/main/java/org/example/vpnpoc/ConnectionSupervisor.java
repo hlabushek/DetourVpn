@@ -84,6 +84,9 @@ final class ConnectionSupervisor {
     long userDisconnected() {
         desired = false;
         attempts = 0;
+        attemptOpen = false;
+        heldForNetwork = false;
+        lastAttemptAt = Long.MIN_VALUE / 2;
         upSince = -1;
         lastStop = "user_stop";
         return ++intentGeneration;
@@ -182,6 +185,9 @@ final class ConnectionSupervisor {
     static final long ATTEMPT_IN_FLIGHT_MS = 60_000;
     private long lastFreshAt = Long.MIN_VALUE / 2;
     private boolean attemptOpen;
+    /** Never rolled back on refusal: one callback must not issue two service starts. */
+    private long attemptSequence;
+    long attemptSequence() { return attemptSequence; }
 
     /** ADR-143: a recovery attempt was started and has not reported back yet. */
     boolean attemptInFlight(long now) {
@@ -196,6 +202,14 @@ final class ConnectionSupervisor {
      * caller can re-signal then (coalesced). Returns NONE with the reason when it does nothing.
      */
     Decision freshSignal(long now, boolean tunnelUp, boolean dartOwner, boolean networkUsable) {
+        return freshSignal(now, tunnelUp, dartOwner, networkUsable, attemptSequence);
+    }
+
+    /** The ordinary evaluation or deadline check on this same signal may have tried already. */
+    Decision freshSignal(long now, boolean tunnelUp, boolean dartOwner, boolean networkUsable,
+            long attemptsBeforeSignal) {
+        if (attemptSequence != attemptsBeforeSignal)
+            return new Decision(Action.NONE, 0, "already_attempted");
         if (tunnelUp) return new Decision(Action.NONE, 0, "up");
         if (!desired) return new Decision(Action.NONE, 0, "not_desired");
         if (terminal(lastStop)) return new Decision(Action.NONE, 0, "terminal");
@@ -223,6 +237,7 @@ final class ConnectionSupervisor {
     }
 
     void attemptStarted(long now, double jitterForNext) {
+        attemptSequence++;
         attemptOpen = true;
         attempts = Math.min(attempts + 1, 16);
         lastAttemptAt = now;
@@ -272,6 +287,14 @@ final class ConnectionSupervisor {
             heldForNetwork = true;
             return new Decision(Action.NONE, 0, "waiting_for_network");
         }
+        // The handover shortcut and the first jittered backoff can both be shorter than
+        // the unanswered-start guard. Wait only to its absolute deadline, never slide it.
+        // On expiry the ordinary longer backoff (if any) remains in force.
+        if (attemptInFlight(now)) {
+            long gap = heldForNetwork ? ATTEMPT_IN_FLIGHT_MS
+                    : Math.max(ATTEMPT_IN_FLIGHT_MS, backoffMs());
+            return new Decision(Action.WAIT, lastAttemptAt + gap - now, "in_flight");
+        }
         if (heldForNetwork && !BACKGROUND_REFUSED.equals(lastStop)) {
             long flap = lastAttemptAt + NETWORK_RETURN_GAP_MS - now;
             if (flap > 0) return new Decision(Action.WAIT, flap, "network_returned");
@@ -305,6 +328,12 @@ final class ConnectionSupervisor {
             default:
                 return false;
         }
+    }
+
+    /** ADR-223: a transport failure does not identify a certificate, TLS or DNS cause. */
+    static String restoreFailureStage(String code) {
+        return "network_unavailable".equals(code) || "api_unavailable".equals(code)
+                ? "native_restore_api" : "native_restore";
     }
 
     /** Stable failure category for diagnostics and the policy above. Unknown = transient. */

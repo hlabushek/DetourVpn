@@ -153,5 +153,88 @@ public class NetworkCallbacksTest {
     @Test public void aValidatedNetworkWithAPortalFlagIsNotBlocking() {
         callbacks.available("wifi", true, true, true);
         assertFalse(physical.captivePortalBlocking());
+        assertTrue("validation ends the portal gate", physical.usable());
+        assertTrue(physical.validated());
+    }
+
+    @Test public void validationUnblocksTheSameNetworkEvenIfPortalFlagLingers() {
+        callbacks.available("wifi", true, true, false);
+        assertFalse(physical.usable());
+        var afterSignIn = callbacks.capabilities("wifi", true, true, true);
+        assertTrue(physical.usable());
+        assertTrue(afterSignIn.evaluateRecovery);
+        assertTrue(afterSignIn.freshSignal);
+        assertEquals("network_usable", afterSignIn.log);
+    }
+
+    @Test public void lossOfInternetCapabilityPublishesOfflineStateWithoutStartingRecovery() {
+        callbacks.reportedAvailable("cell");
+        callbacks.reportedCapabilities("cell", true, true, false, true);
+        var offline = callbacks.reportedCapabilities("cell", true, false, false, true);
+        assertFalse(physical.usable());
+        assertFalse("a stale validation bit is not internet", physical.validated());
+        assertTrue("no onLost is needed to show the loss", offline.publishState);
+        assertFalse(offline.evaluateRecovery);
+        assertFalse(offline.freshSignal);
+        assertFalse(offline.pathChanged);
+        var repeated = callbacks.reportedCapabilities("cell", true, false, false, true);
+        assertFalse("do not emit on every capability refresh", repeated.publishState);
+        var online = callbacks.reportedCapabilities("cell", true, true, false, true);
+        assertTrue(online.evaluateRecovery);
+        assertTrue(online.freshSignal);
+        assertFalse("same transport: do not force a new session", online.pathChanged);
+    }
+
+    @Test public void aValidatedVpnCannotBecomeItsOwnUnderlyingNetwork() {
+        callbacks.reportedAvailable("wifi");
+        assertTrue(callbacks.reportedCapabilities("wifi", true, true, false, true).setDefault);
+        long generation = physical.generation();
+
+        callbacks.reportedAvailable("vpn");
+        var vpn = callbacks.reportedCapabilities("vpn", false, true, false, true);
+        assertFalse(vpn.setDefault);
+        assertFalse(vpn.underlyingStale);
+        assertFalse(vpn.freshSignal);
+        assertFalse(vpn.pathChanged);
+        assertEquals(generation, physical.generation());
+        assertFalse(callbacks.reportedLost("vpn", 1_000).clearDefault);
+        assertTrue(physical.validated());
+    }
+
+    @Test public void aVpnCallbackCannotKeepTheAppOnlineWhenThePhysicalNetworkIsLost() {
+        callbacks.reportedAvailable("wifi");
+        callbacks.reportedCapabilities("wifi", true, true, false, true);
+        assertTrue(callbacks.reportedLost("wifi", 1_000).armLossTimer);
+        callbacks.reportedAvailable("vpn");
+        callbacks.reportedCapabilities("vpn", false, true, false, true);
+        assertFalse(physical.usable());
+        assertTrue("the real loss timer must survive the VPN callback", runTimerAt(9_050));
+        assertEquals("recovering:waiting_for_network", stateAt(9_050));
+    }
+
+    @Test public void lateWifiCallbacksCannotOverrideASelectedCellularPath() {
+        callbacks.reportedAvailable("wifi");
+        callbacks.reportedCapabilities("wifi", true, true, false, true);
+        callbacks.reportedLinkAddresses("wifi", Set.of("192.0.2.1"));
+        callbacks.reportedAvailable("cell");
+        var lateCaps = callbacks.reportedCapabilities("wifi", true, true, true, false);
+        assertNull(lateCaps.log);
+        var lateAddresses = callbacks.reportedLinkAddresses("wifi", Set.of("192.0.2.2"));
+        assertFalse(lateAddresses.pathChanged);
+        var mobile = callbacks.reportedCapabilities("cell", true, true, false, true);
+        assertTrue(mobile.setDefault);
+        assertTrue(mobile.underlyingStale);
+        assertTrue(mobile.pathChanged);
+        assertTrue(mobile.freshSignal);
+        assertFalse(callbacks.reportedLost("wifi", 2_000).clearDefault);
+        assertTrue(physical.validated());
+    }
+
+    @Test public void availabilityAloneAndCapabilitiesAfterLossDoNotProveAPath() {
+        callbacks.reportedAvailable("cell");
+        assertFalse(physical.usable());
+        callbacks.reportedLost("cell", 1_000);
+        assertFalse(callbacks.reportedCapabilities("cell", true, true, false, true).setDefault);
+        assertFalse(physical.usable());
     }
 }

@@ -244,13 +244,15 @@ class SettingsScreen extends StatelessWidget {
         if (c is WindowConnectionController) ...[
           const SizedBox(height: 12),
           NavRow(
-            icon: Icons.apps_rounded,
-            title: 'Приложения вне VPN',
+            icon: isWindowsClient ? Icons.apps_rounded : Icons.route_rounded,
+            title: isWindowsClient ? 'Приложения вне VPN' : 'Маршрутизация',
             subtitle: c.busy
                 ? 'Подождите: идёт подключение или отключение'
                 : c.hasLease
                 ? 'VPN включён: изменения применятся при следующем подключении'
-                : 'Исключённые приложения используют обычную сеть',
+                : isWindowsClient
+                ? 'Исключённые приложения используют обычную сеть'
+                : 'Выберите, какие приложения работают через VPN',
             enabled: !c.busy,
             onTap: () => _openSplitApps(context, c),
           ),

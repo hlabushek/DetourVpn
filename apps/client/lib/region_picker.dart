@@ -5,8 +5,10 @@ import 'package:flutter/material.dart';
 import 'connection.dart';
 import 'country_flag.dart';
 import 'native_tunnel.dart';
+import 'node_choice.dart';
 import 'orbit_widgets.dart';
 import 'panel_servers.dart';
+import 'platform_info.dart';
 import 'ui/components.dart';
 import 'ui/motion.dart';
 import 'ui/tokens.dart';
@@ -40,7 +42,7 @@ Map<String, String> nodeTitles(
   };
 }
 
-/// Manual server choice (ADR-092: no automatic selection or failover).
+/// Manual choice and a one-shot fastest-server shortcut (ADR-211).
 class RegionPickerScreen extends StatefulWidget {
   const RegionPickerScreen({super.key, required this.controller});
   final ConnectionController controller;
@@ -62,6 +64,54 @@ class RegionPickerScreen extends StatefulWidget {
 }
 
 class _RegionPickerScreenState extends State<RegionPickerScreen> {
+  bool _checkingFastest = false;
+  String? _fastestNote;
+
+  Future<void> _selectFastest() async {
+    final c = widget.controller;
+    if (_checkingFastest ||
+        c.busy ||
+        c.nodesLoading ||
+        c.nodesError != null ||
+        !c.nodes.any(nodeAutoEligible)) {
+      return;
+    }
+    final catalog = c.nodes;
+    setState(() {
+      _checkingFastest = true;
+      _fastestNote = null;
+    });
+    await c.measureLatency();
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      setState(() => _checkingFastest = false);
+      return;
+    }
+    setState(() {
+      _checkingFastest = false;
+    });
+    // A refresh, a manual selection or another operation can overlap the echo.
+    if (c.busy ||
+        c.nodesLoading ||
+        c.nodesError != null ||
+        !identical(catalog, c.nodes)) {
+      setState(() => _fastestNote = 'Проверка прервалась. Попробуйте ещё раз.');
+      return;
+    }
+    final best = fastestMeasuredNode(
+      c.nodes,
+      c.latencyMs,
+      current: c.selectedNode,
+    );
+    if (best == null) {
+      setState(
+        () => _fastestNote = 'Не удалось измерить пинг. Можно выбрать вручную.',
+      );
+      return;
+    }
+    _select(best.id);
+  }
+
   void _select(String? value) {
     final c = widget.controller;
     // ADR-119: picking another server while connected or connecting switches to it.
@@ -120,7 +170,11 @@ class _RegionPickerScreenState extends State<RegionPickerScreen> {
     for (final node in c.nodes) {
       byCountry.putIfAbsent(node.countryCode, () => []).add(node);
     }
-    final grouped = byCountry.values.any((list) => list.length > 1);
+    final showFastest = c is WindowConnectionController && !isWindowsClient;
+    final grouped =
+        showFastest &&
+            byCountry.keys.any((code) => parseCountryCode(code) != null) ||
+        byCountry.values.any((list) => list.length > 1);
     final titles = nodeTitles(c.nodes, withCountry: !grouped);
     final fullTitles = grouped ? nodeTitles(c.nodes) : titles;
 
@@ -132,80 +186,84 @@ class _RegionPickerScreenState extends State<RegionPickerScreen> {
       // validates the node when the lease is created.
       final enabled = !locked && node.reason == 'available';
       return OrbitAppear(
+        key: ValueKey(node.id),
         index: order++,
         child: Padding(
           padding: const EdgeInsets.only(bottom: 12),
           child: Semantics(
             button: true,
             selected: selected,
+            onTap: enabled ? () => _select(node.id) : null,
             enabled: enabled,
             label: '${fullTitles[node.id]}, ${nodeMessage(node.reason)}',
             excludeSemantics: true,
             child: Opacity(
               opacity: enabled || selected ? 1 : .55,
-              child: OrbitPanel(
+              child: _SelectionHighlight(
                 selected: selected,
-                padding: EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: compact ? 12 : 16,
-                ),
-                onTap: enabled ? () => _select(node.id) : null,
-                child: Row(
-                  children: [
-                    CountryFlag(node.countryCode, width: 36),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            titles[node.id]!,
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 4),
-                          Wrap(
-                            spacing: 16,
-                            runSpacing: 4,
-                            children: [
-                              StateLabel(
-                                label: state.label,
-                                color: state.color(t),
-                              ),
-                              if (node.probeHost != null)
-                                LatencyLabel(
-                                  ms: c.latencyMs[node.id],
-                                  measuring:
-                                      c.latencyMeasuring &&
-                                      !c.latencyMs.containsKey(node.id),
-                                ),
-                            ],
-                          ),
-                          // ADR-115: a panel server is labelled; on Android it says why not.
-                          if (node.isPanel) ...[
-                            const SizedBox(height: 4),
+                child: OrbitPanel(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: compact ? 12 : 16,
+                  ),
+                  onTap: enabled ? () => _select(node.id) : null,
+                  child: Row(
+                    children: [
+                      CountryFlag(node.countryCode, width: 36),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
                             Text(
-                              node.reason == panelUnsupportedReason
-                                  ? panelServerUnsupportedAndroid
-                                  : panelServerLabel,
-                              style: Theme.of(context).textTheme.bodySmall,
+                              titles[node.id]!,
+                              style: Theme.of(context).textTheme.titleMedium,
                             ),
+                            const SizedBox(height: 4),
+                            Wrap(
+                              spacing: 16,
+                              runSpacing: 4,
+                              children: [
+                                StateLabel(
+                                  label: state.label,
+                                  color: state.color(t),
+                                ),
+                                if (node.probeHost != null)
+                                  LatencyLabel(
+                                    ms: c.latencyMs[node.id],
+                                    measuring:
+                                        c.latencyMeasuring &&
+                                        !c.latencyMs.containsKey(node.id),
+                                  ),
+                              ],
+                            ),
+                            // ADR-115: a panel server is labelled; on Android it says why not.
+                            if (node.isPanel) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                node.reason == panelUnsupportedReason
+                                    ? panelServerUnsupportedAndroid
+                                    : panelServerLabel,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
                           ],
-                        ],
-                      ),
-                    ),
-                    if (selected)
-                      Container(
-                        width: 26,
-                        height: 26,
-                        decoration: BoxDecoration(
-                          color: t.accent,
-                          shape: BoxShape.circle,
                         ),
-                        child: Icon(Icons.check, size: 18, color: t.onAccent),
-                      )
-                    else if (enabled)
-                      Icon(Icons.chevron_right_rounded, color: t.textMuted),
-                  ],
+                      ),
+                      if (selected)
+                        Container(
+                          width: 26,
+                          height: 26,
+                          decoration: BoxDecoration(
+                            color: t.accent,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(Icons.check, size: 18, color: t.onAccent),
+                        )
+                      else if (enabled)
+                        Icon(Icons.chevron_right_rounded, color: t.textMuted),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -221,7 +279,30 @@ class _RegionPickerScreenState extends State<RegionPickerScreen> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
         children: [
-          if (!empty)
+          if (showFastest)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: _FastestCard(
+                checking: _checkingFastest,
+                caption: switch (c) {
+                  _ when _checkingFastest => 'Сравниваем пинг…',
+                  _ when c.nodesLoading => 'Загружаем серверы…',
+                  _ when c.nodesError != null => 'Сначала обновите список',
+                  _ when !c.nodes.any(nodeAutoEligible) =>
+                    'Нет доступных серверов',
+                  _ => _fastestNote ?? 'По пингу среди всех стран',
+                },
+                onTap:
+                    locked ||
+                        _checkingFastest ||
+                        c.nodesLoading ||
+                        c.nodesError != null ||
+                        !c.nodes.any(nodeAutoEligible)
+                    ? null
+                    : () => unawaited(_selectFastest()),
+              ),
+            )
+          else if (!empty)
             Padding(
               padding: const EdgeInsets.only(bottom: 16),
               child: Text(
@@ -256,20 +337,22 @@ class _RegionPickerScreenState extends State<RegionPickerScreen> {
           if (c is! WindowConnectionController)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
-              child: OrbitPanel(
+              child: _SelectionHighlight(
                 selected: c.selectedNode == null,
-                onTap: locked ? null : () => _select(null),
-                child: Row(
-                  children: [
-                    Icon(Icons.public, color: t.accent, size: 28),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Text(
-                        'Первый доступный узел',
-                        style: Theme.of(context).textTheme.titleMedium,
+                child: OrbitPanel(
+                  onTap: locked ? null : () => _select(null),
+                  child: Row(
+                    children: [
+                      Icon(Icons.public, color: t.accent, size: 28),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Text(
+                          'Первый доступный узел',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -279,7 +362,7 @@ class _RegionPickerScreenState extends State<RegionPickerScreen> {
                 padding: const EdgeInsets.fromLTRB(4, 8, 4, 12),
                 child: Text.rich(
                   TextSpan(
-                    text: countryNames[entry.key] ?? 'Другие',
+                    text: countryNames[entry.key] ?? entry.key ?? 'Другие',
                     style: Theme.of(context).textTheme.titleMedium,
                     children: [
                       TextSpan(
@@ -352,5 +435,134 @@ class _RegionPickerScreenState extends State<RegionPickerScreen> {
       return '$n сервера';
     }
     return '$n серверов';
+  }
+}
+
+/// One full-width Soft Orbit card above the country list.
+class _FastestCard extends StatelessWidget {
+  const _FastestCard({
+    required this.checking,
+    required this.caption,
+    this.onTap,
+  });
+  final bool checking;
+  final String caption;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = OrbitTokens.of(context);
+    final styles = Theme.of(context).textTheme;
+    return OrbitPanel(
+      key: const ValueKey('fastest-server'),
+      tone: t.accent,
+      padding: EdgeInsets.zero,
+      onTap: onTap,
+      child: Stack(
+        children: [
+          Positioned(
+            right: -24,
+            top: -36,
+            child: IgnorePointer(
+              child: Container(
+                width: 122,
+                height: 122,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: t.accent.withValues(alpha: .16)),
+                ),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: t.accent.withValues(alpha: .20)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
+            child: Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: t.accent.withValues(alpha: .17),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(Icons.bolt_rounded, size: 25, color: t.accent),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Самый быстрый сервер', style: styles.titleMedium),
+                      const SizedBox(height: 3),
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(caption, style: styles.bodySmall),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (checking)
+                  SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: t.accent,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    color: onTap == null ? t.textMuted : t.accent,
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Only paint animates: focus, actions, and the check are always current.
+class _SelectionHighlight extends StatelessWidget {
+  const _SelectionHighlight({required this.selected, required this.child});
+
+  final bool selected;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = OrbitTokens.of(context);
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        child,
+        Positioned.fill(
+          child: IgnorePointer(
+            child: AnimatedContainer(
+              key: const ValueKey('region-selection-highlight'),
+              duration: OrbitMotion.of(context, OrbitMotion.fast),
+              curve: OrbitMotion.emphasized,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(OrbitTokens.radiusL),
+                border: Border.all(
+                  color: t.accent.withValues(alpha: selected ? 1 : 0),
+                  width: 1.5,
+                ),
+                color: t.accent.withValues(alpha: selected ? .07 : 0),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 }

@@ -2,8 +2,8 @@
 param(
     [ValidateSet('android/arm64', 'android/arm64,android/amd64')]
     [string]$AndroidPlatforms = 'android/arm64,android/amd64',
-    [string]$GoRoot = (Join-Path $PSScriptRoot '..\.cache\toolchains\go1.25.5\go'),
-    [string]$GoPath = (Join-Path $PSScriptRoot '..\.cache\toolchains\go1.25.5\gopath'),
+    [string]$GoRoot = (Join-Path $PSScriptRoot '..\.cache\toolchains\go1.26.10\go'),
+    [string]$GoPath = (Join-Path $PSScriptRoot '..\.cache\toolchains\go1.26.10\gopath'),
     [string]$JdkHome = (Join-Path $PSScriptRoot '..\.cache\toolchains\temurin17.0.21\extract\jdk-17.0.21+9'),
     [string]$AndroidSdk = (Join-Path $env:LOCALAPPDATA 'Android\Sdk'),
     [string]$AndroidNdk = (Join-Path $env:LOCALAPPDATA 'Android\Sdk\ndk\28.2.13676358'),
@@ -23,12 +23,14 @@ $tagSuffix = if ($lock.android_tags -contains 'with_utls') { '-utls' } else { ''
 $sourceArchive = Join-Path $repoRoot 'third_party\amnezia-box\amnezia-box-v1.260910.0-src.zip'
 $patchFiles = @(
     (Join-Path $repoRoot 'third_party\amnezia-box\peer-stats.patch'),
-    (Join-Path $repoRoot 'third_party\amnezia-box\i030-network-monitor-race.patch')
+    (Join-Path $repoRoot 'third_party\amnezia-box\i030-network-monitor-race.patch'),
+    (Join-Path $repoRoot 'third_party\amnezia-box\android-bounded-close.patch'),
+    (Join-Path $repoRoot 'third_party\amnezia-box\android-peer-clock.patch')
 )
 $expectedArchiveHash = '2c7563405aa61cd973a7bd43aef0e22e1ed3ee74e6724a18244a641b8bbfe152'
 $sourceParent = Join-Path $repoRoot '.cache\upstream\amnezia-box-v1.260910.0-src'
 $sourceRoot = Join-Path $sourceParent 'amnezia-box-1.260910.0'
-$outputDirectory = Join-Path $repoRoot '.cache\amnezia-box-build'
+$outputDirectory = Join-Path $repoRoot '.cache\amnezia-box-go126-build'
 $aarName = if ($AndroidPlatforms -eq 'android/arm64') {
     "libbox-1.260910-arm64$tagSuffix.aar"
 } else {
@@ -54,7 +56,22 @@ if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'cmd\internal\build_libb
     throw 'Pinned Amnezia Box source tree is incomplete.'
 }
 Push-Location $sourceRoot
+$previousGitCeiling = $env:GIT_CEILING_DIRECTORIES
 try {
+    # This unpacked source lives under the DetourVPN checkout. Without a
+    # discovery ceiling, git apply sees the outer repo and silently skips every
+    # patch path outside the current .cache subdirectory, even in --check mode.
+    $env:GIT_CEILING_DIRECTORIES = (Resolve-Path -LiteralPath $sourceParent).Path
+    & git rev-parse --is-inside-work-tree 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw 'Refusing to patch libbox through an enclosing Git worktree.' }
+    # Restore the preceding peer-stats patch context before checking the
+    # additive clock hunk on a previously prepared source tree.
+    $clockPatch = $patchFiles[-1]
+    & git apply --reverse --check $clockPatch 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        & git apply --reverse $clockPatch
+        if ($LASTEXITCODE -ne 0) { throw 'Could not refresh the peer-clock patch.' }
+    }
     foreach ($patchFile in $patchFiles) {
         & git apply --reverse --check $patchFile 2>$null
         if ($LASTEXITCODE -eq 0) { continue }
@@ -63,9 +80,26 @@ try {
         & git apply $patchFile
         if ($LASTEXITCODE -ne 0) { throw 'Pinned Amnezia Box patch failed to apply.' }
     }
-} finally { Pop-Location }
+    $serviceSource = Get-Content -LiteralPath 'experimental/libbox/service.go' -Raw
+    $monitorSource = Get-Content -LiteralPath 'experimental/libbox/monitor.go' -Raw
+    $hasPeerStats = $serviceSource.Contains('func (s *BoxService) PeerStats() (string, error)')
+    $hasMonitorLock = $monitorSource.Contains('m.interfaceUpdateAccess.Lock()')
+    if (!$hasPeerStats -or !$hasMonitorLock) {
+        throw 'Required libbox peer statistics or interface synchronization patch is absent.'
+    }
+    if (-not (Select-String -Quiet -LiteralPath (Join-Path $sourceRoot 'experimental\libbox\service.go') -Pattern 's\.boundedClose\.wait')) {
+        throw 'Bounded native close is missing after patch application.'
+    }
+} finally {
+    $env:GIT_CEILING_DIRECTORIES = $previousGitCeiling
+    Pop-Location
+}
 $goVersion = (& (Join-Path $GoRoot 'bin\go.exe') version | Out-String).Trim()
-if ($goVersion -ne 'go version go1.25.5 windows/amd64') { throw "Unexpected Go toolchain: $goVersion" }
+if ($goVersion -ne 'go version go1.26.10 windows/amd64') { throw "Unexpected Go toolchain: $goVersion" }
+$cgoGenerator = Join-Path $GoRoot 'src\cmd\cgo\out.go'
+if (-not (Select-String -Quiet -SimpleMatch -LiteralPath $cgoGenerator -Pattern '__attribute__((aligned(%d))) _cgo_argtype')) {
+    throw 'The Android toolchain must align exported cgo argument frames (golang/go#46893).'
+}
 $javaVersionInfo = New-Object System.Diagnostics.ProcessStartInfo
 $javaVersionInfo.FileName = Join-Path $JdkHome 'bin\java.exe'
 $javaVersionInfo.Arguments = '-version'

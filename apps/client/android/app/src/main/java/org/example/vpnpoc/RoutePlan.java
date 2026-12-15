@@ -17,6 +17,8 @@ final class RoutePlan {
 
     /** The TUN routes all IPv4 and IPv6 destinations into the tunnel. */
     static final String[] ROUTE_ADDRESSES = {"0.0.0.0/0", "::/0"};
+    /** Local ingress only; distinct from the leased AWG peer address. */
+    static final String DOMAIN_LAB_TUN_ADDRESS = "198.18.7.1/30";
     /** AAAA answers are not synthesized for the profile upstream. */
     static final String DNS_STRATEGY = "ipv4_only";
 

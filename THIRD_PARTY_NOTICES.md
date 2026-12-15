@@ -4,7 +4,7 @@
 
 The Android beta runtime embeds Amnezia Box `v1.260910.0` (peeled commit
 `16724484cfa00d9b2c14d8280dc055564e2e12ba`) with the local peer-statistics
-patch in `third_party/amnezia-box/peer-stats.patch`. The matching upstream
+patch in `third_party/amnezia-box/peer-stats.patch`. The Android recovery candidate also applies the network monitor, bounded shutdown, and peer-clock patches in `third_party/amnezia-box/`. The matching upstream
 source archive is `third_party/amnezia-box/amnezia-box-v1.260910.0-src.zip`;
 its SHA-256 and build selection are in `third_party/amnezia-box/source-lock.json`.
 The source archive includes the upstream `LICENSE` and dependency notices.

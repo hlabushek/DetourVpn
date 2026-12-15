@@ -23,7 +23,7 @@ public class DiagnosticReportTextTest {
             assertEquals(true, text.contains("\nВремя с handshake: m5_to_30"));
             assertEquals(true, text.contains("\nОкно: open"));
             assertEquals(true, text.contains("\nСмена сети: recent"));
-            assertEquals(true, text.contains("окно не удалось продлить"));
+            assertEquals(true, text.contains("Окно не удалось продлить"));
             assertEquals(false, text.contains("unknown"));
         }
     }
@@ -38,6 +38,13 @@ public class DiagnosticReportTextTest {
         }
         assertThrows(IllegalArgumentException.class, () -> DiagnosticReportText.format(
                 "native_down", "native_secret", null, null, null, null, "general"));
+    }
+
+    @Test public void watchdogHintDoesNotClaimOperatingSystemStoppedVpn() {
+        String text = DiagnosticReportText.format("native_down", "native_watchdog_restart",
+                "confirmed", null, "ended", "earlier", "watchdog_restart");
+        assertEquals(true, text.contains("Автовосстановление не подтвердило работу туннеля"));
+        assertEquals(false, text.contains("Android остановил"));
     }
 
     @Test public void nativeTimeoutCodeIsAccepted() {

@@ -172,4 +172,27 @@ public class ConnectionStateTest {
         f.lastStop = "dead_peer_failover";
         assertEquals("recovering:dead_peer", of(f));
     }
+
+    @Test public void secondOnlyDisplayCannotRoundAHandshakeOntoANewPath() {
+        var facts = new ConnectionState.Facts();
+        facts.desired = facts.tunnelUp = facts.networkUsable = true;
+        facts.handshakeAgeSeconds = 0;
+        facts.handshakeAgeMs = 700;
+        facts.networkChangeAgeMs = 500;
+        assertEquals("recovering:network_changed", ConnectionState.of(facts).toString());
+        facts.handshakeAgeMs = 450;
+        assertEquals("connected:verified", ConnectionState.of(facts).toString());
+    }
+
+    @Test public void unconfirmedTeardownCannotClaimConnectedOrCleanlyDisconnected() {
+        var facts = new ConnectionState.Facts();
+        facts.desired = facts.tunnelUp = facts.networkUsable = true;
+        facts.handshakeAgeSeconds = 1;
+        facts.stopUnconfirmed = true;
+        assertEquals("recovering:native_disconnect_failed", ConnectionState.of(facts).toString());
+        facts.desired = false;
+        assertEquals("recovering:native_disconnect_failed", ConnectionState.of(facts).toString());
+        facts.stopUnconfirmed = facts.tunnelUp = false;
+        assertEquals("disconnected:none", ConnectionState.of(facts).toString());
+    }
 }

@@ -68,9 +68,61 @@ public class ConnectionWiringTest {
         String app = source("ClientApplication.java");
         assertTrue("no per-read wall-clock age", !app.contains("now - handshake")
                 && !app.contains("wall - handshake") && !app.contains("handshake <= "));
-        assertTrue(body(app, "ConnectionState connectionState()").contains("handshakeClock.ageSeconds("));
-        assertTrue(body(app, "private void watchTunnel()").contains("handshakeClock.ageMs("));
-        assertTrue(body(app, "Map<String, Object> snapshot()").contains("handshakeClock.ageSeconds("));
+        for (String method : new String[] {"ConnectionState connectionState()",
+                "private void watchTunnel()", "Map<String, Object> snapshot()"}) {
+            String sample = body(app, method);
+            assertTrue(sample.contains("provider.lastHandshakeEpochMillis()"));
+            assertTrue(sample.contains("handshakeClock.ageMs("));
+            assertTrue(!sample.contains("provider.lastHandshakeSeconds()"));
+        }
+    }
+
+    /**
+     * ADR-146 (overnight A4): after a restart in place the underlying network is set only after
+     * the new interface exists (restartInPlace first, then the stale flag, then applyUnderlying),
+     * and a flag that could not be applied yet is retried by the next watch tick. Static order
+     * check only: whether establish() really clears the underlying network needs a device.
+     */
+    @Test public void theUnderlyingNetworkIsSetAfterTheRestartInPlace() throws Exception {
+        String app = source("ClientApplication.java");
+        String restart = body(app, "private void restartTunnel()");
+        int inPlace = restart.indexOf("provider.restartInPlace()");
+        int stale = restart.indexOf("underlyingStale = true");
+        int apply = restart.indexOf("applyUnderlying()");
+        int failed = restart.indexOf("catch (");
+        assertTrue("restart in place first", inPlace >= 0 && stale > inPlace);
+        assertTrue("then the underlying network", apply > stale);
+        assertTrue("only the SDK failure triggers teardown", failed > inPlace && failed < stale);
+        assertTrue(restart.indexOf("giveUpWindow(") > failed
+                && restart.lastIndexOf("giveUpWindow(") < stale);
+        assertTrue(restart.indexOf("restarted = provider.isUp()") > inPlace);
+        assertTrue(restart.indexOf("if (!restarted)") > failed);
+        assertTrue(restart.indexOf("watchdog.restartCompleted(") > restart.indexOf("if (!restarted)"));
+        assertTrue(restart.indexOf("enforceDeadline()") > inPlace
+                && restart.indexOf("enforceDeadline()") < apply);
+        assertTrue("one restart per call", inPlace == restart.lastIndexOf("provider.restartInPlace()"));
+        String begin = body(app, "void beginWindow()");
+        assertTrue("a new window sets it too",
+                begin.indexOf("underlyingStale = true") >= 0
+                        && begin.indexOf("applyUnderlying()") > begin.indexOf("underlyingStale = true"));
+        String watch = body(app, "private void watchTunnel()");
+        assertTrue("a stale flag is retried on the next tick", watch.contains("applyUnderlying()"));
+        String applyBody = body(app, "private void applyUnderlying()");
+        assertTrue("never cleared while the tunnel is down",
+                applyBody.indexOf("!tunnelUpNow()") >= 0
+                        && applyBody.indexOf("!tunnelUpNow()") < applyBody.indexOf("underlyingStale = false"));
+    }
+
+    /** A per-UID default callback can select our own VPN, as observed on Pixel. */
+    @Test public void modernAndroidObservesAPhysicalNetworkRatherThanItsOwnVpn() throws Exception {
+        String app = source("ClientApplication.java");
+        String watch = body(app, "private void watchNetwork()");
+        assertTrue("modern Android requests a matching non-VPN path",
+                watch.contains("registerBestMatchingNetworkCallback")
+                        && watch.contains("NET_CAPABILITY_NOT_VPN"));
+        assertTrue("capabilities, not onAvailable alone, prove the path is physical",
+                watch.contains("reportedCapabilities") && watch.contains("TRANSPORT_VPN"));
+        assertTrue("the API 24-30 fallback remains", watch.contains("registerDefaultNetworkCallback"));
     }
 
     /** ADR-155: a failed native init is retried before UI calls and before a restore engine. */
@@ -90,5 +142,81 @@ public class ConnectionWiringTest {
         int retry = activity.indexOf("if (!storage && !preference) app.ensureNative();");
         int check = activity.indexOf("if (!storage && !preference && app.provider == null)");
         assertTrue("retried before the provider check", retry >= 0 && check > retry);
+    }
+
+    @Test public void lossInvalidatesProbesEvenBetweenTicks() throws Exception {
+        String app = source("ClientApplication.java");
+        String apply = body(app, "private void applyNetwork(");
+        assertTrue(apply.contains("!physical.usable() && out.publishState"));
+        assertTrue(apply.contains("deadPeer.pathInterrupted()"));
+        String result = body(app, "private void probeFinished(");
+        int check = result.indexOf("!deadPeer.acceptsProbe(id)");
+        assertTrue(check >= 0 && result.indexOf("deadPeer.probeResult(") > check);
+        String pending = body(app, "private void schedulePendingWatch(");
+        assertTrue(pending.contains("if (!physical.usable()) return;"));
+        String underlying = body(app, "private void applyUnderlying()");
+        assertTrue(underlying.indexOf("underlyingStale = false")
+                > underlying.indexOf("service.setUnderlyingNetworks("));
+    }
+
+    @Test public void renewerKeepsTeardownIndependentOfTheAlarmService() throws Exception {
+        String renew = source("NativeRenewer.java");
+        String stop = body(renew, "synchronized void stop()");
+        assertTrue(stop.indexOf("state = null") >= 0);
+        assertTrue(stop.indexOf("try { alarms().cancel(") > stop.indexOf("state = null"));
+        assertTrue(stop.contains("catch (RuntimeException"));
+        assertTrue(body(renew, "private synchronized void finish(").contains("if (state != s)"));
+        String schedule = body(renew, "private synchronized void schedule(");
+        assertTrue(schedule.contains("if (state != s)"));
+        assertTrue(schedule.contains("s.plan.exactAlarmRefused()"));
+        String attempt = body(renew, "private long attempt(");
+        assertTrue(attempt.contains("plan.useExactAlarm(exactAlarmAllowed())"));
+        assertTrue(attempt.indexOf("plan.rateLimitWaitMs(") < attempt.indexOf("plan.due("));
+        assertTrue(body(source("ClientApplication.java"), "private void applyNetwork(")
+                .contains("if (physical.usable() && tunnelUpNow()) renewer.pathRestored()"));
+    }
+
+    @Test public void legacyPassiveCandidatesDoNotBindOrAdvertiseAnInferredDefault() throws Exception {
+        String app = source("ClientApplication.java");
+        String watch = body(app, "private void watchNetwork()");
+        int best = watch.indexOf("registerBestMatchingNetworkCallback(");
+        int passive = watch.indexOf("manager.registerNetworkCallback(physicalRequest,");
+        assertTrue(best >= 0 && passive > best);
+        assertTrue(watch.contains("candidates.preferred(network)"));
+        assertTrue(watch.contains("candidates.lost(network)"));
+        assertTrue(!watch.contains("requestNetwork(") && !watch.contains("bindProcessToNetwork("));
+        assertTrue(body(app, "private void applyUnderlying()").contains("|| passiveNetworkFallback"));
+    }
+
+    @Test public void androidProofRetainsSdkPrecisionUntilTheFlutterBoundary() throws Exception {
+        String app = source("ClientApplication.java");
+        String snapshot = body(app, "Map<String, Object> snapshot()");
+        assertTrue(snapshot.contains("handshakeAgeMs < changeAge"));
+        assertTrue(snapshot.contains("watchdog.awaitingNetworkProof(sampledAt, handshakeAgeMs)"));
+        assertTrue(snapshot.contains("value.put(\"handshakeAgeMs\", handshakeAgeMs)"));
+        String provider = new String(Files.readAllBytes(Paths.get("..", "..", "..", "android",
+                "app", "src", "main", "java", "org", "example", "vpnpoc", "AwgProviderV1.java")),
+                StandardCharsets.UTF_8);
+        String precise = body(provider, "public long lastHandshakeEpochMillis()");
+        assertTrue(precise.contains("peers.length != 1"));
+        assertTrue(precise.contains("peer.latestHandshakeEpochMillis()"));
+    }
+
+    @Test public void watchdogAndExpiryOnlyReportDownAfterTheBackendConfirmsIt() throws Exception {
+        String app = source("ClientApplication.java");
+        String stop = body(app, "void stop() throws Exception");
+        int confirm = stop.indexOf("ProviderStop.confirmed(provider::disconnect, provider::isUp)");
+        assertTrue(confirm >= 0 && stop.indexOf("setDeadline(0)") > confirm
+                && stop.indexOf("window.clear()") > confirm);
+        assertTrue(body(app, "void enforceDeadline()").contains("stopAutomaticWindow("));
+        assertTrue(body(app, "private void giveUpWindow(").contains("stopAutomaticWindow("));
+        String automatic = body(app, "private void stopAutomaticWindow(");
+        int seal = automatic.indexOf("window.closing = true");
+        int arm = automatic.indexOf("armWatch(");
+        int exit = automatic.indexOf("return;", arm);
+        assertTrue(seal >= 0 && arm > seal && exit > arm && automatic.indexOf("stopped(why)") > exit);
+        assertTrue(body(app, "void evaluateRecovery()").contains("if (window.closing) return;"));
+        assertTrue(body(app, "private void watchTunnel()").indexOf("if (window.closing)")
+                < body(app, "private void watchTunnel()").indexOf("watchdog.decide("));
     }
 }

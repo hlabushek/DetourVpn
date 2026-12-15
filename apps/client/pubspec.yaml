@@ -1,13 +1,16 @@
 name: vpn_client
 description: I-013 Android connection client for the bounded I-012 tunnel lifecycle.
 publish_to: none
-version: 0.1.0-beta.37+37
+version: 0.1.0-beta.47+47
 environment:
   sdk: '>=3.9.0 <4.0.0'
 dependencies:
   flutter:
     sdk: flutter
+  flutter_svg: 2.3.0
+  vector_graphics: 1.2.2
 dev_dependencies:
+  vector_graphics_compiler: 1.2.6
   flutter_test:
     sdk: flutter
   integration_test:
@@ -15,4 +18,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/orbit/
+    - path: assets/orbit_motion/
+      transformers:
+        - package: vector_graphics_compiler

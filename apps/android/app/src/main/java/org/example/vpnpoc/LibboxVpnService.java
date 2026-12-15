@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Sole Android VPN service and libbox platform adapter for the beta client. */
 public final class LibboxVpnService extends VpnService implements PlatformInterface {
     static final String ACTION_START = "org.example.vpnpoc.action.LIBBOX_START";
+    static final String ACTION_RESTORE = "org.example.vpnpoc.libbox.RESTORE";
     private static final String CHANNEL = "detourvpn_vpn";
     private static final int NOTIFICATION_ID = 7301;
     private static volatile boolean libboxSetup;
@@ -48,12 +49,28 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
     private final AtomicLong networkCallbackSequence = new AtomicLong();
     private final Map<InterfaceUpdateListener, ConnectivityManager.NetworkCallback> monitors =
             new ConcurrentHashMap<>();
-    private volatile BoxService box;
+    private final LibboxCloseFence<BoxService> box = new LibboxCloseFence<>();
     private volatile ParcelFileDescriptor tunDescriptor;
+
+    private volatile boolean promoted;
+    private volatile boolean destroyed;
+    private volatile boolean revoked;
+    private volatile boolean policyAllowsDirect;
+
+    boolean usable() { return promoted && !destroyed && !revoked; }
+    boolean wasRevoked() { return revoked; }
 
     @Override public void onCreate() {
         super.onCreate();
-        startInForeground();
+        ClientApplication app = (ClientApplication) getApplication();
+        try {
+            startInForeground();
+            promoted = true;
+            app.domainLabServiceCreated(this);
+        } catch (RuntimeException refusal) {
+            app.foregroundRefused();
+            stopSelf();
+        }
     }
 
     private void startInForeground() {
@@ -83,33 +100,45 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if ((intent == null || !ACTION_START.equals(intent.getAction()))
-                && intent != null && VpnService.SERVICE_INTERFACE.equals(intent.getAction())) {
-            ((ClientApplication) getApplication()).startAlwaysOnRecovery(this);
-        } else if (intent == null) {
-            ((ClientApplication) getApplication()).startAlwaysOnRecovery(this);
+        String action = intent == null ? null : intent.getAction();
+        if (!usable()) {
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
         }
-        return START_STICKY;
+        if (ACTION_START.equals(action)) return START_NOT_STICKY;
+        if (EngineAssembly.DOMAIN_RECOVERY
+                && (SERVICE_INTERFACE.equals(action) || ACTION_RESTORE.equals(action))) {
+            // The common recovery owner checks current service, consent, desired
+            // state, and lease generation before touching the API. Null or
+            // unrelated starts can never create a fresh wish.
+            ((ClientApplication) getApplication()).startAlwaysOnRecovery(this);
+            return START_NOT_STICKY;
+        }
+        stopSelfResult(startId);
+        return START_NOT_STICKY;
     }
 
     @Override public IBinder onBind(Intent intent) {
+        if (!usable() || intent == null) return null;
         if (VpnService.SERVICE_INTERFACE.equals(intent.getAction())) return super.onBind(intent);
         return binder;
     }
 
     @Override public void onRevoke() {
-        stopBox();
+        revoked = true;
+        stopBoxBestEffort();
         super.onRevoke();
     }
 
     @Override public void onDestroy() {
-        stopBox();
+        destroyed = true;
+        stopBoxBestEffort();
         for (var callback : monitors.values()) {
             try { getConnectivity().unregisterNetworkCallback(callback); }
             catch (RuntimeException ignored) { }
         }
         monitors.clear();
-        ((ClientApplication) getApplication()).stopAlwaysOnService(this);
+        ((ClientApplication) getApplication()).domainLabServiceStopped(this);
         super.onDestroy();
     }
 
@@ -118,20 +147,23 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
     }
 
     final class LocalBinder extends android.os.Binder {
-        void connect(String configuration) throws Exception { startBox(configuration); }
-        void disconnect() { stopBox(); }
-        boolean isUp() { return box != null; }
+        void connect(String configuration, boolean allowsDirect) throws Exception {
+            startBox(configuration, allowsDirect);
+        }
+        void disconnect() throws Exception { stopBox(); }
+        boolean isUp() { return box.current() != null && tunDescriptor != null; }
         String peerStats() throws Exception {
-            BoxService service = box;
+            BoxService service = box.current();
             if (service == null) throw new IllegalStateException("vpn_not_active");
             return service.peerStats();
         }
     }
 
-    private synchronized void startBox(String configuration) throws Exception {
-        if (configuration == null || configuration.length() > 65536 || prepare(this) != null)
+    private synchronized void startBox(String configuration, boolean allowsDirect) throws Exception {
+        if (!usable() || configuration == null || configuration.length() > 65536 || prepare(this) != null)
             throw new IllegalArgumentException("vpn_configuration_invalid");
         stopBox();
+        policyAllowsDirect = allowsDirect;
         if (!libboxSetup) {
             SetupOptions setup = new SetupOptions();
             setup.setBasePath(getFilesDir().getAbsolutePath());
@@ -140,6 +172,7 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
             setup.setFixAndroidStack(Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1);
             try {
                 Libbox.setup(setup);
+                if (EngineAssembly.DOMAIN_RECOVERY) setUpCrashDiagnostics();
             } catch (Exception | LinkageError failure) {
                 logStartFailure("libbox_setup", failure);
                 throw failure;
@@ -148,6 +181,8 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
         }
         final BoxService service;
         try {
+            // Validate with the pinned native parser before an Android TUN can be opened.
+            Libbox.checkConfig(configuration);
             trace("libbox_new_service_begin");
             service = Libbox.newService(configuration, this);
             trace("libbox_new_service_returned");
@@ -156,15 +191,32 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
             throw failure;
         }
         try {
+            box.adopt(service);
             trace("libbox_service_start_begin");
             service.start();
+            if (tunDescriptor == null) throw new IllegalStateException("vpn_establish_failed");
             trace("libbox_service_start_returned");
-            box = service;
         } catch (Exception | LinkageError failure) {
             logStartFailure("libbox_service_start", failure);
-            try { service.close(); } catch (Exception ignored) { }
-            closeTunDescriptor();
+            try { stopBox(); }
+            catch (Exception | LinkageError cleanupFailure) { failure.addSuppressed(cleanupFailure); }
             throw failure;
+        }
+    }
+
+    private void setUpCrashDiagnostics() {
+        java.io.File stderr = new java.io.File(getCacheDir(), "libbox-rc-stderr");
+        try {
+            for (String marker : LibboxCrashDigest.read(stderr)) {
+                android.util.Log.i("DetourVpnNativeCrash", "rc_frame=" + marker);
+            }
+            if (stderr.exists() && !stderr.delete()) {
+                trace("rc_crash_cache_unavailable");
+                return;
+            }
+            Libbox.redirectStderr(stderr.getAbsolutePath());
+        } catch (Exception | LinkageError ignored) {
+            trace("rc_crash_capture_unavailable");
         }
     }
 
@@ -205,6 +257,8 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
                 if (normalized.contains("start inbound/tun[tun-in]")) return "tun_inbound_start";
                 if (normalized.contains("socket_protection_failed")) return "socket_protection";
                 if (normalized.contains("vpn_permission_missing")) return "vpn_permission";
+                if (normalized.contains("need one more ipv4 address for dns hijacking"))
+                    return "tun_dns_address";
                 if (normalized.contains("vpn_establish_failed")) return "android_tun_establish";
                 if (normalized.contains("open tun")) return "android_tun_open";
                 if (normalized.contains("create tunnel")) return "awg_tun_create";
@@ -230,20 +284,32 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
         }
     }
 
-    private synchronized void stopBox() {
-        BoxService service = box;
-        box = null;
-        if (service != null) {
-            try { service.close(); } catch (Exception ignored) { }
+    private synchronized void stopBox() throws Exception {
+        try {
+            box.close(BoxService::close);
+        } catch (Exception | LinkageError unconfirmed) {
+            // Do not falsely report a confirmed stop or overwrite native ownership.
+            logStartFailure("libbox_stop_unconfirmed", unconfirmed);
+            try { closeTunDescriptor(); }
+            catch (java.io.IOException fdFailed) { unconfirmed.addSuppressed(fdFailed); }
+            throw unconfirmed;
         }
         closeTunDescriptor();
     }
 
-    private void closeTunDescriptor() {
+    private void stopBoxBestEffort() {
+        try { stopBox(); }
+        catch (Exception | LinkageError ignored) {
+            // Android owns the outer teardown on revoke/destroy; only the
+            // worker-side explicit stop can acknowledge a confirmed close.
+        }
+    }
+
+    private void closeTunDescriptor() throws java.io.IOException {
         ParcelFileDescriptor descriptor = tunDescriptor;
-        tunDescriptor = null;
         if (descriptor != null) {
-            try { descriptor.close(); } catch (java.io.IOException ignored) { }
+            descriptor.close();
+            tunDescriptor = null;
         }
     }
 
@@ -300,6 +366,12 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
         if (established == null) throw new IllegalStateException("vpn_establish_failed");
         closeTunDescriptor();
         tunDescriptor = established;
+        // Never start selective routing under Lockdown. Android knows the
+        // VPN service here, but the engine has not yet been given the TUN FD.
+        if (policyAllowsDirect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isLockdownEnabled()) {
+            closeTunDescriptor();
+            throw new IllegalStateException("domain_split_unavailable_in_lockdown");
+        }
         return established.getFd();
     }
 
@@ -340,7 +412,8 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
     }
     @Override public String packageNameByUid(int uid) throws Exception {
         String[] names = getPackageManager().getPackagesForUid(uid);
-        if (names == null || names.length == 0) throw new IllegalStateException("owner_not_found");
+        // A shared UID cannot safely be attributed to an arbitrary package.
+        if (names == null || names.length != 1) throw new IllegalStateException("owner_not_found");
         return names[0];
     }
     @Override public int uidByPackageName(String packageName) throws Exception {
@@ -349,21 +422,55 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
 
     @Override public void startDefaultInterfaceMonitor(InterfaceUpdateListener listener) throws Exception {
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            private Network deliveredNetwork;
+            private String deliveredName;
+            private int deliveredIndex;
+
+            private void deliver(Network network, String source) {
+                if (monitors.get(listener) != this) return;
+                LinkProperties link = getConnectivity().getLinkProperties(network);
+                NetworkCapabilities caps = getConnectivity().getNetworkCapabilities(network);
+                if (link == null || link.getInterfaceName() == null || caps == null
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
+                try {
+                    NetworkInterface system = NetworkInterface.getByName(link.getInterfaceName());
+                    if (system == null || system.isLoopback()) return;
+                    String name = link.getInterfaceName();
+                    int index = system.getIndex();
+                    // Same interface: validation, DNS and metering churn must not rebind AWG.
+                    if (network.equals(deliveredNetwork) && name.equals(deliveredName)
+                            && index == deliveredIndex) return;
+                    if (monitors.get(listener) != this) return;
+                    notifyInterface(listener, name, index,
+                            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), source);
+                    deliveredNetwork = network;
+                    deliveredName = name;
+                    deliveredIndex = index;
+                } catch (Exception ignored) {
+                    trace("network_callback_snapshot_unavailable");
+                }
+            }
+
             @Override public void onAvailable(Network network) {
-                notifyInterface(listener, network, "available");
+                deliver(network, "available");
             }
             @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                notifyInterface(listener, network, "capabilities_changed");
+                deliver(network, "capabilities_changed");
             }
             @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
-                notifyInterface(listener, network, "link_properties_changed");
+                deliver(network, "link_properties_changed");
+            }
+            @Override public void onLost(Network network) {
+                if (network.equals(deliveredNetwork)) deliveredNetwork = null;
             }
         };
-        monitors.put(listener, callback);
+        if (monitors.putIfAbsent(listener, callback) != null)
+            throw new IllegalStateException("vpn_monitor_already_registered");
         try {
             getConnectivity().registerDefaultNetworkCallback(callback);
         } catch (Exception | LinkageError failure) {
-            monitors.remove(listener);
+            monitors.remove(listener, callback);
             logStartFailure("android_interface_monitor", failure);
             throw failure;
         }
@@ -372,28 +479,12 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
         ConnectivityManager.NetworkCallback callback = monitors.remove(listener);
         if (callback != null) getConnectivity().unregisterNetworkCallback(callback);
     }
-    private void notifyInterface(InterfaceUpdateListener listener, Network network, String source) {
+    private void notifyInterface(InterfaceUpdateListener listener, String name, int index,
+            boolean metered, String source) {
         long sequence = networkCallbackSequence.incrementAndGet();
         trace("network_callback_" + source + "_begin_" + sequence);
-        LinkProperties link = getConnectivity().getLinkProperties(network);
-        NetworkCapabilities caps = getConnectivity().getNetworkCapabilities(network);
-        if (link == null || link.getInterfaceName() == null) {
-            trace("network_callback_snapshot_unavailable_" + sequence);
-            return;
-        }
-        try {
-            NetworkInterface system = NetworkInterface.getByName(link.getInterfaceName());
-            if (system == null) {
-                trace("network_callback_interface_unavailable_" + sequence);
-                return;
-            }
-            trace("network_callback_update_begin_" + sequence);
-            listener.updateDefaultInterface(link.getInterfaceName(), system.getIndex(),
-                    caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), false);
-            trace("network_callback_update_returned_" + sequence);
-        } catch (Exception ignored) {
-            trace("network_callback_update_failed_" + sequence);
-        }
+        listener.updateDefaultInterface(name, index, metered, false);
+        trace("network_callback_update_returned_" + sequence);
     }
 
     @Override public NetworkInterfaceIterator getInterfaces() throws Exception {
@@ -416,7 +507,8 @@ public final class LibboxVpnService extends VpnService implements PlatformInterf
             item.setFlags(OsConstants.IFF_UP | OsConstants.IFF_RUNNING);
             List<String> addresses = new ArrayList<>();
             for (var address : system.getInterfaceAddresses())
-                addresses.add(address.getAddress().getHostAddress() + "/" + address.getNetworkPrefixLength());
+                addresses.add(AndroidInterfaceCidr.format(address.getAddress(),
+                        address.getNetworkPrefixLength()));
             item.setAddresses(new ArrayStringIterator(addresses));
             List<String> dns = new ArrayList<>();
             for (InetAddress address : link.getDnsServers()) dns.add(address.getHostAddress());

@@ -2,7 +2,6 @@ package org.example.vpnpoc;
 
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Set;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.Interface;
@@ -80,12 +79,14 @@ final class LibboxConfigFactory {
         awg.put("peers", new JSONArray().put(peer));
 
         JSONObject tun = new JSONObject().put("type", "tun").put("tag", "tun-in")
-                .put("address", addresses).put("mtu", mtu)
+                // This is the ingress to the local router, not the AWG peer
+                // endpoint. A /32 lease must remain unchanged on that endpoint.
+                .put("address", new JSONArray().put(RoutePlan.DOMAIN_LAB_TUN_ADDRESS)).put("mtu", mtu)
                 .put("auto_route", true).put("strict_route", true).put("stack", "gvisor")
-                .put("route_address", new JSONArray().put(RoutePlan.ROUTE_ADDRESSES[0]).put(RoutePlan.ROUTE_ADDRESSES[1]));
+                .put("route_address", new JSONArray().put(RoutePlan.ROUTE_ADDRESSES[0]));
         JSONArray rules = new JSONArray();
-        rules.put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"));
         rules.put(new JSONObject().put("action", "sniff"));
+        rules.put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"));
         if (!mode.equals("all")) {
             String target = mode.equals("exclude") ? "direct" : "awg";
             if (!packages.isEmpty()) {
@@ -120,8 +121,7 @@ final class LibboxConfigFactory {
                 .put("strategy", RoutePlan.DNS_STRATEGY);
         JSONArray endpoints = new JSONArray().put(awg);
         JSONArray outbounds = new JSONArray()
-                .put(new JSONObject().put("type", "direct").put("tag", "direct"))
-                .put(new JSONObject().put("type", "block").put("tag", "block"));
+                .put(new JSONObject().put("type", "direct").put("tag", "direct"));
         JSONObject route = new JSONObject().put("rules", rules).put("final", mode.equals("include") ? "direct" : "awg")
                 .put("find_process", mode.equals("all") ? false : !packages.isEmpty())
                 .put("auto_detect_interface", true);

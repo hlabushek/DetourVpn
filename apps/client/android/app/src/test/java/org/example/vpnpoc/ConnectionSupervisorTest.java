@@ -7,6 +7,14 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 public class ConnectionSupervisorTest {
+    @Test public void restoreStageIsCoarseAndNeverEchoesFailureDetails() {
+        assertEquals("native_restore_api", ConnectionSupervisor.restoreFailureStage("network_unavailable"));
+        assertEquals("native_restore_api", ConnectionSupervisor.restoreFailureStage("api_unavailable"));
+        assertEquals("native_restore", ConnectionSupervisor.restoreFailureStage("permission_denied"));
+        assertEquals("native_restore", ConnectionSupervisor.restoreFailureStage("other"));
+        assertEquals("native_restore", ConnectionSupervisor.restoreFailureStage(null));
+    }
+
     private static ConnectionSupervisor connected() {
         var s = new ConnectionSupervisor();
         s.userConnected();
@@ -532,5 +540,67 @@ public class ConnectionSupervisorTest {
         s.tunnelDown("lease_expired");
         assertEquals(ConnectionSupervisor.Action.START_RECOVERY,
                 s.evaluate(2, false, false, false, true).action);
+    }
+
+    @Test public void ordinaryEvaluationCannotDuplicateAnUnansweredStartBeforeTimeout() {
+        for (boolean loss : new boolean[] {false, true}) {
+            var s = connected();
+            s.tunnelDown("lease_expired");
+            s.attemptStarted(5_000, 0);
+            if (loss) s.evaluate(6_000, false, false, false, false);
+            long deadline = 5_000 + ConnectionSupervisor.ATTEMPT_IN_FLIGHT_MS;
+            for (long now : new long[] {16_000, 30_000, deadline - 1}) {
+                var decision = s.evaluate(now, false, false, false, true);
+                assertEquals(ConnectionSupervisor.Action.WAIT, decision.action);
+                assertEquals(deadline - now, decision.delayMs);
+            }
+            assertEquals(ConnectionSupervisor.Action.START_RECOVERY,
+                    s.evaluate(deadline, false, false, false, true).action);
+        }
+    }
+
+    @Test public void expiryOfAnUnansweredAttemptDoesNotShortenOrdinaryLongBackoff() {
+        var s = connected();
+        s.tunnelDown("lease_expired");
+        for (int i = 0; i < 3; i++) {
+            s.attemptStarted(0, 0.5);
+            s.recoveryFailed("api_unavailable");
+        }
+        s.attemptStarted(0, 0.5);
+        assertEquals(240_000, s.backoffMs());
+        var atTimeout = s.evaluate(60_000, false, false, false, true);
+        assertEquals(ConnectionSupervisor.Action.WAIT, atTimeout.action);
+        assertEquals(180_000, atTimeout.delayMs);
+        assertEquals(ConnectionSupervisor.Action.START_RECOVERY,
+                s.evaluate(240_000, false, false, false, true).action);
+    }
+
+    @Test public void stopClosesAnUnansweredAttemptBeforeANewUserSession() {
+        var s = connected();
+        s.tunnelDown("lease_expired");
+        s.attemptStarted(0, 0.5);
+        s.userDisconnected();
+        assertFalse(s.attemptInFlight(500));
+        assertEquals("not_desired", s.evaluate(500, false, false, false, true).why);
+        s.userConnected();
+        assertEquals(ConnectionSupervisor.Action.START_RECOVERY,
+                s.evaluate(1_000, false, false, false, true).action);
+    }
+
+    @Test public void oneNetworkEventCannotImmediatelyRepeatItsOwnRefusedStart() {
+        var s = connected();
+        s.tunnelDown("lease_expired");
+        long before = s.attemptSequence();
+        assertEquals(ConnectionSupervisor.Action.START_RECOVERY,
+                s.evaluate(5_000, false, false, false, true).action);
+        s.attemptStarted(5_000, 0.5);
+        s.startRefused(5_000);
+        // No tolerance interval: even a long system call is still one signal.
+        assertEquals("already_attempted", s.freshSignal(7_500, false, false, true, before).why);
+        assertEquals("background_start_refused", s.stopCategory());
+        assertEquals(0, s.attempts());
+        // A distinct fresh signal can still clear an older refusal under ADR-143.
+        assertEquals(ConnectionSupervisor.Action.START_RECOVERY,
+                s.freshSignal(8_000, false, false, true, s.attemptSequence()).action);
     }
 }

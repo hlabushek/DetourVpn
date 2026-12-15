@@ -33,6 +33,19 @@ final class AwgProviderV1 implements TunnelProviderV1 {
     @Override public void restartInPlace() throws Exception { backend.restartInPlace(); }
     @Override public boolean isUp() { return backend.getState(tunnel) == Tunnel.State.UP; }
     @Override public long lastHandshakeSeconds() { return backend.getLastHandshake(tunnel); }
+    @Override public long lastHandshakeEpochMillis() {
+        // GoBackend.getStatistics parses both last_handshake_time_sec and _nsec. Its
+        // getLastHandshake convenience API drops the fraction needed to order handovers.
+        try {
+            var stats = backend.getStatistics(tunnel);
+            var peers = stats.peers();
+            if (peers.length != 1) return -1;
+            var peer = stats.peer(peers[0]);
+            return peer == null ? -1 : peer.latestHandshakeEpochMillis();
+        } catch (RuntimeException | LinkageError unavailable) {
+            return -1; // unavailable is never proof of a path
+        }
+    }
     @Override public long transferBytes() {
         if (!isUp()) return -1;
         var stats = backend.getStatistics(tunnel);
@@ -48,5 +61,12 @@ final class AwgProviderV1 implements TunnelProviderV1 {
         if (stats.peers().length != 1) return -1;
         long rx = stats.totalRx();
         return rx >= 0 ? rx : -1;
+    }
+    @Override public DirectionalBytes directionalBytes() {
+        if (!isUp()) return null;
+        var stats = backend.getStatistics(tunnel);
+        if (stats.peers().length != 1) return null;
+        long rx = stats.totalRx(), tx = stats.totalTx();
+        return rx < 0 || tx < 0 ? null : new DirectionalBytes(rx, tx);
     }
 }

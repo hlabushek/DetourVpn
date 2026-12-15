@@ -1,4 +1,5 @@
 import java.io.File
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -6,6 +7,32 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 val i028IsolatedPackage = providers.gradleProperty("i028IsolatedPackage").orNull == "true"
+val domainPreview = providers.gradleProperty("detourDomainPreview").orNull == "true"
+val domainRecoveryCandidate = providers.gradleProperty("detourDomainRecoveryCandidate").orNull == "true"
+if (domainRecoveryCandidate && !domainPreview)
+    throw GradleException("The recovery candidate must remain a separately signed preview")
+
+val domainPreviewAar = if (domainPreview) {
+    val archive = providers.gradleProperty("detourDomainLabAar").orNull?.let(::File)
+    if (archive == null || !archive.isAbsolute || !archive.isFile)
+        throw GradleException("Domain preview requires the reviewed Android AAR")
+    if (domainRecoveryCandidate) {
+        val expected = providers.gradleProperty("detourDomainLibboxSha256").orNull
+        val digest = MessageDigest.getInstance("SHA-256")
+        archive.inputStream().use { input ->
+            val bytes = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(bytes)
+                if (count < 0) break
+                digest.update(bytes, 0, count)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (expected == null || !actual.equals(expected, ignoreCase = true))
+            throw GradleException("The recovery candidate requires the verified native AAR digest")
+    }
+    archive
+} else null
 val clientApplicationId = "com.detourvpn.client"
 val targetAbiFilters = providers.gradleProperty("target-platform").orNull
     ?.split(',')
@@ -33,6 +60,8 @@ if (betaSigningProvided.isNotEmpty() && betaSigningProvided.size != betaSigningE
     throw GradleException("Incomplete beta signing environment; missing variables: ${missing.joinToString()}")
 }
 val betaSigningEnabled = betaSigningProvided.size == betaSigningEnvironment.size
+if (domainPreview && (betaSigningEnabled || i028IsolatedPackage))
+    throw GradleException("The domain preview may not reuse release keys or packages")
 if (betaSigningEnabled && clientApplicationId == "org.example.vpnclient") {
     throw GradleException("Choose a stable beta application ID before enabling release signing")
 }
@@ -49,14 +78,16 @@ if (betaKeystore != null) {
 }
 android {
     namespace = "org.example.vpnclient"
+    buildFeatures { buildConfig = true }
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     defaultConfig {
         applicationId = clientApplicationId
-        minSdk = 24
+        buildConfigField("boolean", "DOMAIN_RECOVERY_CANDIDATE", domainRecoveryCandidate.toString())
+        minSdk = if (domainPreview) 29 else 24
         targetSdk = 36
-        versionCode = 37
-        versionName = "0.1.0-beta.37"
+        versionCode = if (domainRecoveryCandidate) 52 else if (domainPreview) 49 else 47
+        versionName = if (domainRecoveryCandidate) "0.1.0-beta.48-recovery-rc.3" else if (domainPreview) "0.1.0-beta.48-preview.2" else "0.1.0-beta.47"
         testInstrumentationRunner = if (providers.gradleProperty("i028FlutterInstrumentation").orNull == "true")
             "androidx.test.runner.AndroidJUnitRunner" else "org.example.vpnpoc.I025DeviceTests"
         ndk { abiFilters += targetAbiFilters }
@@ -71,8 +102,15 @@ android {
         srcDir("../../../android/app/src/main/java")
         exclude("**/MainActivity.java", "**/PocApplication.java")
         // ADR-084: the beta uses the proven AWG GoBackend; the experimental Libbox engine is not built.
-        exclude("**/LibboxProviderV1.java", "**/LibboxVpnService.java")
+        if (domainPreview) srcDir("src/domainLab/java")
+        else {
+            srcDir("src/goBackend/java")
+            exclude("**/LibboxProviderV1.java", "**/LibboxVpnService.java")
+        }
     }
+    if (domainPreview) sourceSets["release"].manifest.srcFile(
+        if (domainRecoveryCandidate) "src/domainRecovery/AndroidManifest.xml" else "src/domainPreview/AndroidManifest.xml"
+    )
     sourceSets["test"].java.srcDir("../../../android/app/src/test/java")
     packaging {
         jniLibs.useLegacyPackaging = false
@@ -98,8 +136,9 @@ android {
             if (i028IsolatedPackage) applicationIdSuffix = ".i028"
         }
         release {
-            // ADR-098: Always-on and sticky restore use the headless recovery path (ADR-042).
-            manifestPlaceholders["supportsAlwaysOn"] = "true"
+            // The one-device preview only exercises manual connection and routing.
+            manifestPlaceholders["supportsAlwaysOn"] = (!domainPreview).toString()
+            if (domainPreview) applicationIdSuffix = if (domainRecoveryCandidate) ".domainrc" else ".domainpreview"
             isMinifyEnabled = false
             isShrinkResources = false
             if (betaSigningEnabled) {
@@ -108,10 +147,17 @@ android {
         }
     }
 }
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("debug")) {
+    if (domainPreview) it.enable = false
+}
+tasks.withType<Test>().configureEach {
+    systemProperty("detour.domainLab.expected", domainPreview.toString())
+}
 flutter { source = "../.." }
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }
 dependencies {
     implementation(project(":tunnel"))
+    if (domainPreviewAar != null) implementation(files(domainPreviewAar))
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.20")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.3.0")

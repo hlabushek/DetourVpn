@@ -1,0 +1,32 @@
+--- a/transport/awg/device.go
++++ b/transport/awg/device.go
+@@ -160,6 +160,7 @@
+ 	}
+ 	var peerCount int
+ 	var handshake, received, sent int64
++	handshakeNanos := int64(-1)
+ 	scanner := bufio.NewScanner(strings.NewReader(state))
+ 	for scanner.Scan() {
+ 		key, value, found := strings.Cut(scanner.Text(), "=")
+@@ -171,6 +172,8 @@
+ 			peerCount++
+ 		case "last_handshake_time_sec":
+ 			handshake, err = strconv.ParseInt(value, 10, 64)
++		case "last_handshake_time_nsec":
++			handshakeNanos, err = strconv.ParseInt(value, 10, 64)
+ 		case "rx_bytes":
+ 			received, err = strconv.ParseInt(value, 10, 64)
+ 		case "tx_bytes":
+@@ -183,9 +186,9 @@
+ 	if err := scanner.Err(); err != nil {
+ 		return "", err
+ 	}
+-	if peerCount != 1 || handshake < 0 || received < 0 || sent < 0 {
++	if peerCount != 1 || handshake < 0 || handshakeNanos < -1 || handshakeNanos >= 1000000000 || received < 0 || sent < 0 {
+ 		return "", fmt.Errorf("unexpected AWG peer stats shape")
+ 	}
+-	return fmt.Sprintf(`{"peer_count":%d,"last_handshake_time_sec":%d,"rx_bytes":%d,"tx_bytes":%d}`,
+-		peerCount, handshake, received, sent), nil
++	return fmt.Sprintf(`{"peer_count":%d,"last_handshake_time_sec":%d,"last_handshake_time_nsec":%d,"rx_bytes":%d,"tx_bytes":%d}`,
++		peerCount, handshake, handshakeNanos, received, sent), nil
+ }

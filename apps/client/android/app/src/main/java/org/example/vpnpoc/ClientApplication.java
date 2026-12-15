@@ -4,6 +4,8 @@ import android.app.Application;
 import android.net.VpnService;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.Build;
 import android.os.SystemClock;
 import android.os.Handler;
 import android.os.PowerManager;
@@ -13,7 +15,6 @@ import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.embedding.engine.dart.DartExecutor;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
-import io.flutter.plugins.GeneratedPluginRegistrant;
 import java.net.URI;
 import java.util.HashMap;
 import java.util.Map;
@@ -29,6 +30,15 @@ import org.amnezia.awg.crypto.KeyPair;
 public final class ClientApplication extends Application implements Tunnel {
     final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     final AtomicLong generation = new AtomicLong();
+    /** ADR-214: one observational sample at a time; worker thread only. */
+    private boolean trafficRatePending;
+    // ADR-213: main thread only. No Activity, Intent extras or durable toggle command.
+    final QuickTileRequest tileRequest = new QuickTileRequest();
+    MethodChannel tileChannel;
+    Runnable tileRefresh;
+    // ADR-215: optional presentation hint, fenced by the live connection. Worker thread only.
+    String widgetConnection;
+    String widgetLocation;
     KeyPair key;
     SecureVault vault;
     final WindowDeadline window = new WindowDeadline();
@@ -128,6 +138,12 @@ public final class ClientApplication extends Application implements Tunnel {
      * or bootstrapFailed, at most {@link ConnectionSupervisor#RESTORE_BOOTSTRAP_MS}). Worker thread.
      */
     private boolean restoreBootstrapping;
+    // ADR-219: worker only. This tap is not a persisted "stay connected" wish.
+    private QuickLaunch.Tap quickPending;
+    private boolean quickStarting;
+    private FlutterEngine quickClosing;
+    private volatile Object bootstrapOwner;
+    boolean quickStarting() { return quickStarting || quickClosing != null; }
     private java.util.concurrent.ScheduledFuture<?> bootstrapTimeout;
     /** ADR-144: elapsed realtime the current window's tunnel came up, -1 if none. Worker thread. */
     private long windowUpAt = -1;
@@ -137,6 +153,8 @@ public final class ClientApplication extends Application implements Tunnel {
     private String lastLoggedState = "";
     /** ADR-146: the current default physical network (null when lost). Worker thread only. */
     private android.net.Network defaultNetwork;
+    /** A passive candidate is not proof of the OS default. Never pin its metering hint. */
+    private volatile boolean passiveNetworkFallback;
     /** ADR-146: the VPN's underlying network must be set again (new path or new interface). */
     private boolean underlyingStale;
     /** ADR-146: confirms a network loss after {@link PhysicalNetwork#LOSS_CONFIRM_MS}. */
@@ -169,16 +187,30 @@ public final class ClientApplication extends Application implements Tunnel {
             // Already released by the timeout.
         }
     }
+    void domainLabServiceCreated(VpnService service) {
+        if (EngineAssembly.USES_LIBBOX) protector = ServiceProtector.created(protector, service);
+    }
+
+    void domainLabServiceStopped(VpnService service) {
+        if (EngineAssembly.USES_LIBBOX) {
+            protector = ServiceProtector.stopped(protector, service);
+            stopAlwaysOnService(service);
+        }
+    }
+
     @Override public void onCreate() {
         super.onCreate();
         processStart = SystemClock.elapsedRealtime();
         log("process_start");
         loadProbeConfig();
-        GoBackend.setAlwaysOnCallback(new GoBackend.AlwaysOnCallback() {
+        if (!EngineAssembly.USES_LIBBOX) GoBackend.setAlwaysOnCallback(new GoBackend.AlwaysOnCallback() {
             // ADR-141: no Always-on read here. Before establish() and in onDestroy Android answers
             // isAlwaysOn() == false whatever the setting is; snapshot() reads it while up.
+            @Override public void foregroundRefused() {
+                ClientApplication.this.foregroundRefused();
+            }
             @Override public void alwaysOnTriggered(GoBackend.VpnService service) {
-                protector = ServiceProtector.created(protector, service);
+                if (!service.usable() || protector != service) return;
                 startAlwaysOnRecovery(service);
             }
             // ADR-149 (6.1): also the instance a UI connect started, so a UI-started tunnel can
@@ -186,6 +218,16 @@ public final class ClientApplication extends Application implements Tunnel {
             // alwaysOnStopped, so the two never reorder.
             @Override public void serviceCreated(GoBackend.VpnService service) {
                 protector = ServiceProtector.created(protector, service);
+                // Failed UI starts can leave a promoted service without a backend tunnel.
+                // Wait out any tap and serialize with connect(), never stop a pending promotion.
+                worker.schedule(() -> {
+                    if (currentService(service) && ServiceLifecycle.orphaned(
+                            provider != null && provider.isUp(), deadline, recoveryService != null,
+                            restoreEngineAlive(), quickClosing != null)) {
+                        log("idle_service_stop");
+                        service.stopSelf();
+                    }
+                }, QuickTileRequest.VALID_MS + 1_000L, TimeUnit.MILLISECONDS);
             }
             @Override public void alwaysOnStopped(GoBackend.VpnService service) {
                 protector = ServiceProtector.stopped(protector, service);
@@ -197,8 +239,20 @@ public final class ClientApplication extends Application implements Tunnel {
         // ADR-141: beta.33 and older stored false "off" readings; drop them.
         if (connectionPrefs.contains(AlwaysOnStatus.LEGACY_PREF_KEY))
             connectionPrefs.edit().remove(AlwaysOnStatus.LEGACY_PREF_KEY).apply();
-        worker.execute(() -> supervisor.restore(wantsConnected(this)));
+        worker.execute(() -> {
+            boolean wanted = wantsConnected(this);
+            if (wanted && AndroidStopHistory.stopped(this,
+                    connectionPrefs.getLong("resume_since_ms", 0))) {
+                // Android's Stop button may leave jobs and alarms runnable. They are not consent.
+                log("system_user_stop");
+                BackstopJobService.cancel(this); // Persisted jobs belong to the previous process.
+                userDisconnect();
+                return;
+            }
+            supervisor.restore(wanted && wantsConnected(this));
+        });
         worker.execute(this::initNative);
+        worker.execute(() -> DetourWidgets.changed(this, DetourWidgets.read(this).kind));
         watchNetwork();
         watchWake();
         // ADR-135: the 15 s tunnel check is armed by setDeadline and stops when no window is up.
@@ -226,7 +280,7 @@ public final class ClientApplication extends Application implements Tunnel {
             initStage = "device_key";
             if (key == null) key = vault.device();
             initStage = "awg_backend";
-            provider = new AwgProviderV1(this, this);
+            provider = EngineAssembly.create(this);
             if ("native_unavailable".equals(reason)) reason = "";
             initFailedAt = -1;
             if (failureStage.equals("native_init")) failureStage = "";
@@ -289,7 +343,7 @@ public final class ClientApplication extends Application implements Tunnel {
 
     /** ADR-142/144, worker thread: a Dart controller that can still act owns recovery. */
     private boolean dartOwner() {
-        return ConnectionSupervisor.dartOwnsRecovery(uiForeground,
+        return ConnectionSupervisor.dartOwnsRecovery(uiForeground || restoreBootstrapping,
                 ConnectionSupervisor.restoreEngineOwnsRecovery(recoveryEngine != null,
                         restoreBootstrapping, tunnelUpNow()));
     }
@@ -299,6 +353,7 @@ public final class ClientApplication extends Application implements Tunnel {
      * in Doze; end it so native owns recovery (fix for an engine that blocked recovery forever).
      */
     private void endIdleRestoreEngine() {
+        if (quickClosing != null) return; // the stopped owner's controller is settling its lease
         if (recoveryEngine == null || restoreBootstrapping || tunnelUpNow()) return;
         log("restore_ended", "tunnel_lost");
         stopAlwaysOnRecovery();
@@ -306,6 +361,8 @@ public final class ClientApplication extends Application implements Tunnel {
 
     /** ADR-144, worker thread: clears the restore bootstrap state and its timeout. */
     private void bootstrapEnded() {
+        bootstrapOwner = null;
+        quickStarting = false;
         restoreBootstrapping = false;
         if (bootstrapTimeout != null) bootstrapTimeout.cancel(false);
         bootstrapTimeout = null;
@@ -372,27 +429,30 @@ public final class ClientApplication extends Application implements Tunnel {
     ConnectionState connectionState() {
         long now = SystemClock.elapsedRealtime();
         var facts = new ConnectionState.Facts();
-        facts.desired = supervisor.desired();
+        facts.desired = supervisor.desired() || quickStarting;
         facts.tunnelUp = tunnelUpNow();
+        facts.stopUnconfirmed = window.closing;
         facts.networkUsable = physical.usable();
         facts.networkLossPending = physical.lossPending(now);
         if (facts.tunnelUp) {
             try {
-                facts.handshakeAgeSeconds = handshakeClock.ageSeconds(
-                        provider.lastHandshakeSeconds(), System.currentTimeMillis(), now);
+                long handshake = provider.lastHandshakeEpochMillis();
+                long wallMs = System.currentTimeMillis();
+                now = SystemClock.elapsedRealtime();
+                facts.handshakeAgeMs = handshakeClock.ageMs(handshake, wallMs, now);
+                facts.handshakeAgeSeconds = HandshakeClock.seconds(facts.handshakeAgeMs);
             } catch (RuntimeException | LinkageError unavailable) {
                 facts.handshakeAgeSeconds = -1;
             }
         }
         facts.networkChangeAgeMs = lastNetworkChangeAt < 0 ? -1 : now - lastNetworkChangeAt;
         // ADR-151: a handshake after the change (or its restart) ends "network_changed" at once.
-        facts.restartPending = watchdog.awaitingNetworkProof(now,
-                facts.handshakeAgeSeconds < 0 ? -1 : facts.handshakeAgeSeconds * 1000);
+        facts.restartPending = watchdog.awaitingNetworkProof(now, facts.handshakeAgeMs);
         facts.inboundFlowing = facts.tunnelUp && deadPeer.flowing(now);
         facts.dataStalled = facts.tunnelUp && deadPeer.stalled(now);
         facts.captivePortal = physical.captivePortalBlocking(); // ADR-148 (5.3)
         facts.windowAgeMs = windowUpAt < 0 ? -1 : now - windowUpAt;
-        facts.restoring = (recoveryEngine != null && restoreBootstrapping)
+        facts.restoring = quickStarting || restoreBootstrapping
                 || supervisor.attemptInFlight(now);
         facts.lastStop = supervisor.lastStop();
         return ConnectionState.of(facts);
@@ -404,7 +464,7 @@ public final class ClientApplication extends Application implements Tunnel {
         value.put("state", state.kind.wire);
         value.put("reason", state.reason);
         value.put("desired", supervisor.desired());
-        value.put("restoreActive", recoveryEngine != null);
+        value.put("restoreActive", restoreEngineAlive());
         value.put("nativeRenewal", renewer.active());
         boolean up = tunnelUpNow();
         value.put("up", up);
@@ -439,7 +499,9 @@ public final class ClientApplication extends Application implements Tunnel {
             log("state", state.kind.wire + "_" + state.reason);
         }
         lastPublished = key;
+        if (changed) DetourWidgets.changed(this, state.kind);
         mainThread.post(() -> {
+            if (tileRefresh != null) tileRefresh.run();
             var sink = stateSink;
             if (sink == null) return;
             try { sink.success(event); } catch (RuntimeException ignored) { /* Engine gone. */ }
@@ -565,12 +627,19 @@ public final class ClientApplication extends Application implements Tunnel {
      * and nothing runs, clear the backoff and recover at once; at most one such attempt per 30 s.
      */
     void freshSignal(String kind) {
+        freshSignal(kind, supervisor.attemptSequence());
+    }
+
+    private void freshSignal(String kind, long attemptsBeforeSignal) {
         enforceDeadline();
+        if (window.closing) return;
         if (!startupSettled()) return; // ADR-144: the settle task evaluates shortly.
         endIdleRestoreEngine();
         long now = SystemClock.elapsedRealtime();
         boolean up = tunnelUpNow();
-        var decision = supervisor.freshSignal(now, up, dartOwner(), physical.usable());
+        var decision = supervisor.freshSignal(now, up, dartOwner(), physical.usable(),
+                attemptsBeforeSignal);
+        if ("already_attempted".equals(decision.why)) return; // preserve the actual result note
         switch (decision.action) {
             case START_RECOVERY:
                 log("fresh_signal", kind);
@@ -596,11 +665,9 @@ public final class ClientApplication extends Application implements Tunnel {
      * elapsed-realtime counts deep sleep, and the node removes the peer at not_after anyway.
      */
     void enforceDeadline() {
-        if (deadline > 0 && SystemClock.elapsedRealtime() >= deadline) {
+        if (!window.closing && deadline > 0 && SystemClock.elapsedRealtime() >= deadline) {
             observeHandshake();
-            try { stop(); reason = "lease_expired"; failedAt("native_deadline"); }
-            catch (Exception ignored) { reason = "native_disconnect_failed"; failedAt("native_disconnect"); }
-            stopped(reason);
+            stopAutomaticWindow("lease_expired", "native_deadline");
         }
     }
 
@@ -628,6 +695,7 @@ public final class ClientApplication extends Application implements Tunnel {
 
     /** ADR-135: the one pending tunnel check; re-armed only while a window is up. Worker thread. */
     private void armWatch(long delayMs) {
+        if (EngineAssembly.DOMAIN_LAB && !window.closing) return;
         if (watchTick != null) watchTick.cancel(false);
         watchTick = worker.schedule(this::watchTunnel, delayMs, TimeUnit.MILLISECONDS);
     }
@@ -675,6 +743,7 @@ public final class ClientApplication extends Application implements Tunnel {
 
     /** ADR-124/125, worker thread. Native recovery runs only when no Dart controller owns it. */
     void evaluateRecovery() {
+        if (window.closing) return; // the local handle may still be alive
         // ADR-144: until the UI said whether it is open (bounded), decide nothing (R5).
         if (!startupSettled()) return;
         endIdleRestoreEngine();
@@ -703,6 +772,7 @@ public final class ClientApplication extends Application implements Tunnel {
     private long companionRefusedAt = Long.MIN_VALUE / 2;
     /** ADR-147: the periodic backstop job is known to be scheduled in this process. */
     private boolean backstopScheduled;
+    private long backstopRetryAt;
 
     /**
      * ADR-147 (3.3, 3.4), worker thread: keep the companion foreground service only during a
@@ -710,17 +780,23 @@ public final class ClientApplication extends Application implements Tunnel {
      * recovery decision, window start and user disconnect.
      */
     private void updateDozeAids() {
-        boolean desired = supervisor.desired();
-        if (desired && !backstopScheduled) {
-            BackstopJobService.ensureScheduled(this);
-            backstopScheduled = true;
+        if (EngineAssembly.DOMAIN_LAB) return;
+        boolean desired = supervisor.desired() && wantsConnected(this);
+        long now = SystemClock.elapsedRealtime();
+        if (desired && !backstopScheduled && now >= backstopRetryAt) {
+            backstopScheduled = BackstopJobService.ensureScheduled(this);
+            if (!backstopScheduled) {
+                backstopRetryAt = now + ConnectionSupervisor.REFUSED_RETRY_MS;
+                log("backstop_refused");
+                worker.schedule(this::updateDozeAids, ConnectionSupervisor.REFUSED_RETRY_MS,
+                        TimeUnit.MILLISECONDS);
+            }
         } else if (!desired && backstopScheduled) {
             BackstopJobService.cancel(this);
             backstopScheduled = false;
         }
         boolean wanted = DozeSurvival.companionWanted(desired, tunnelUpNow(),
                 ConnectionSupervisor.terminal(supervisor.lastStop()));
-        long now = SystemClock.elapsedRealtime();
         if (wanted && !companionRequested && !companionRunning) {
             if (now - companionRefusedAt < ConnectionSupervisor.REFUSED_RETRY_MS) return;
             if (!DozeSurvival.companionMayStart(android.os.Build.VERSION.SDK_INT,
@@ -731,8 +807,8 @@ public final class ClientApplication extends Application implements Tunnel {
             }
             try {
                 var start = new android.content.Intent(this, RecoveryCompanionService.class);
-                if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(start);
-                else startService(start);
+                if ((Build.VERSION.SDK_INT >= 26 ? startForegroundService(start)
+                        : startService(start)) == null) throw new IllegalStateException();
                 companionRequested = true;
                 log("companion_start");
             } catch (RuntimeException refused) {
@@ -794,7 +870,7 @@ public final class ClientApplication extends Application implements Tunnel {
      * sends a fresh signal when the VPN is wanted, no tunnel is up and nothing is in flight.
      * {@code done} finishes the job.
      */
-    void backstop(Runnable done) {
+    void backstop(java.util.function.BooleanSupplier active, Runnable done) {
         PowerManager.WakeLock lock = null;
         try {
             PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
@@ -809,12 +885,14 @@ public final class ClientApplication extends Application implements Tunnel {
                         - SystemClock.elapsedRealtime()) + 50;
         worker.schedule(() -> {
             try {
+                if (!active.getAsBoolean()) return;
                 log("backstop");
+                long before = supervisor.attemptSequence();
                 enforceDeadline();
                 long now = SystemClock.elapsedRealtime();
-                if (DozeSurvival.backstopSignal(supervisor.desired(), tunnelUpNow(),
+                if (active.getAsBoolean() && DozeSurvival.backstopSignal(restoreWanted(), tunnelUpNow(),
                         supervisor.attemptInFlight(now))) {
-                    freshSignal("backstop");
+                    freshSignal("backstop", before);
                 } else if (!supervisor.desired()) {
                     // The VPN is no longer wanted (also a job left from an earlier process).
                     BackstopJobService.cancel(this);
@@ -825,26 +903,72 @@ public final class ClientApplication extends Application implements Tunnel {
             } finally {
                 try { if (held != null && held.isHeld()) held.release(); }
                 catch (RuntimeException ignored) { /* Released by its timeout. */ }
-                done.run();
+                mainThread.post(done); // Serialized with onStopJob and any next invocation.
             }
         }, settle, TimeUnit.MILLISECONDS);
     }
 
+    /** Worker queue owns all attempts. A late refusal cannot tear down a later healthy tunnel. */
+    void foregroundRefused() {
+        worker.execute(() -> {
+            if (tunnelUpNow() || restoreBootstrapping || recoveryEngine != null) return;
+            if (quickStarting && quickPending != null) {
+                quickStarting = false;
+                quickPending = null;
+                quickFailure("refused");
+            }
+            log("foreground_refused");
+            if (restoreWanted()) {
+                recoveryNote = ConnectionSupervisor.BACKGROUND_REFUSED;
+                failedAt("native_restore");
+                supervisor.startRefused(SystemClock.elapsedRealtime());
+                scheduleRecoveryAlarm(ConnectionSupervisor.REFUSED_RETRY_MS);
+                updateDozeAids();
+            }
+            publishState();
+        });
+    }
+
+    private boolean restoreWanted() {
+        if (EngineAssembly.DOMAIN_LAB) return false;
+        return ServiceLifecycle.restoreAllowed(supervisor.desired(), wantsConnected(this),
+                supervisor.lastStop());
+    }
+
+    /** BootReceiver runs on main. Seal the gate there and reconcile both intent stores on worker. */
+    void restoreConsentRevoked() {
+        sealUserStop();
+        worker.execute(() -> {
+            if (tunnelUpNow() || wantsConnected(this)) return;
+            consentRevoked();
+            updateDozeAids();
+            publishState();
+        });
+    }
+
+    private void consentRevoked() {
+        setWantsConnected(this, false);
+        renewer.stop();
+        reason = "vpn_revoked";
+        failedAt("android_vpn_permission");
+        supervisor.tunnelDown(reason);
+        cancelRecoveryAlarm();
+        log("vpn_revoked");
+    }
+
     private void startRecovery(long now) {
+        if (!restoreWanted()) return;
         log("recovery_start", supervisor.stopCategory());
-        if (VpnService.prepare(this) != null) {
-            reason = "vpn_revoked";
-            failedAt("android_vpn_permission");
-            if (supervisor.tunnelDown(reason)) setWantsConnected(this, false);
-            cancelRecoveryAlarm();
-            return;
-        }
         supervisor.attemptStarted(now, java.util.concurrent.ThreadLocalRandom.current().nextDouble());
         try {
-            android.content.Intent restore = new android.content.Intent(this, GoBackend.VpnService.class)
-                    .setAction(GoBackend.VpnService.RESTORE_ACTION);
-            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(restore);
-            else startService(restore);
+            if (VpnService.prepare(this) != null) {
+                consentRevoked();
+                return;
+            }
+            android.content.Intent restore = EngineAssembly.recoveryIntent(this);
+            if (restore == null) throw new IllegalStateException("vpn_restore_unavailable");
+            if ((Build.VERSION.SDK_INT >= 26 ? startForegroundService(restore)
+                    : startService(restore)) == null) throw new IllegalStateException();
             recoveryNote = "restore_started";
         } catch (RuntimeException refused) {
             // ADR-134: Android 12+ background-start limits. The intent stays; the next trigger
@@ -857,7 +981,7 @@ public final class ClientApplication extends Application implements Tunnel {
             return;
         }
         // If the restore never reports back (process trouble), look again after the backoff.
-        scheduleRecoveryAlarm(Math.max(supervisor.backoffMs(), 60_000));
+        scheduleRecoveryAlarm(Math.max(supervisor.backoffMs(), ConnectionSupervisor.ATTEMPT_IN_FLIGHT_MS));
     }
 
     private void scheduleRecoveryAlarm(long delayMs) {
@@ -917,7 +1041,15 @@ public final class ClientApplication extends Application implements Tunnel {
 
     /** ADR-124: explicit user disconnect (UI channel `setIntent false`). Worker thread. */
     void userDisconnect() {
+        endUserWish();
+        if (recoveryEngine != null || restoreBootstrapping) stopAlwaysOnRecovery();
+        updateDozeAids(); // ADR-147: no companion and no backstop once the user disconnected.
+        publishState();
+    }
+
+    private void endUserWish() {
         generation.incrementAndGet();
+        quickStarting = false; // The service callback still checks the cancelled tap's generation.
         failureStage = "";
         supervisor.userDisconnected();
         setWantsConnected(this, false);
@@ -925,9 +1057,49 @@ public final class ClientApplication extends Application implements Tunnel {
         log("user_disconnect");
         deadPeer.reset(); // ADR-148: the next connect starts a fresh probe ladder.
         failoverRequested = false;
-        if (recoveryEngine != null) stopAlwaysOnRecovery();
-        updateDozeAids(); // ADR-147: no companion and no backstop once the user disconnected.
+    }
+
+    /** Worker only. Stop locally first; keep just the authenticated owner for normal DELETE. */
+    void stopQuickOwner() {
+        if (quickClosing != null) return;
+        var channel = recoveryChannel;
+        var engine = recoveryEngine;
+        if (engine == null || channel == null) {
+            userDisconnect(); // No engine yet: there can be no admission from this tap.
+            return;
+        }
+        endUserWish();
+        bootstrapEnded();
+        quickClosing = engine;
+        try { stop(); } catch (Exception failure) { failedAt("native_disconnect"); }
+        updateDozeAids();
         publishState();
+        worker.schedule(() -> finishQuickClose(engine, false), 25, TimeUnit.SECONDS);
+        mainThread.post(() -> {
+            if (recoveryEngine != engine) return;
+            try {
+                channel.invokeMethod("userStop", null, new MethodChannel.Result() {
+                    @Override public void success(Object value) {
+                        worker.execute(() -> finishQuickClose(engine, Boolean.TRUE.equals(value)));
+                    }
+                    @Override public void error(String c, String m, Object d) { success(false); }
+                    @Override public void notImplemented() { success(false); }
+                });
+            } catch (RuntimeException detached) {
+                worker.execute(() -> finishQuickClose(engine, false));
+            }
+        });
+    }
+
+    private void finishQuickClose(FlutterEngine owner, boolean closed) {
+        if (quickClosing != owner || recoveryEngine != owner) return;
+        log("quick_stop", closed ? "closed" : "reconcile_required");
+        stopAlwaysOnRecovery();
+        publishState();
+        if (!closed) mainThread.post(() -> {
+            if (QuickActions.unlocked(this)) android.widget.Toast.makeText(this,
+                    "Проверьте завершение подключения в DetourVPN.", android.widget.Toast.LENGTH_SHORT).show();
+        });
     }
 
     /** Worker thread. One reading for {@link #handshakes}; never throws. */
@@ -939,46 +1111,119 @@ public final class ClientApplication extends Application implements Tunnel {
     }
 
     /**
-     * ADR-127: default physical network changes (Wi-Fi <-> mobile, loss and return, a new local
+     * ADR-127/202: physical network changes (Wi-Fi <-> mobile, loss and return, a new local
      * address on the same network) feed the watchdog; a network becoming usable re-checks at once.
-     * The app's own UID is outside the VPN, so this callback sees the physical network.
+     * Do not assume the per-UID default is physical: on a Pixel it selected the app's own VPN.
      */
     private void watchNetwork() {
         try {
             ConnectivityManager manager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            manager.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
-                @Override public void onAvailable(android.net.Network network) {
-                    NetworkCapabilities caps = null;
-                    try { caps = manager.getNetworkCapabilities(network); }
-                    catch (RuntimeException ignored) { /* Capabilities callback follows. */ }
-                    final NetworkCapabilities known = caps;
-                    worker.execute(() -> applyNetwork(network, networkCallbacks.available(
-                            network.toString(), known == null || hasInternet(known),
-                            known != null && captive(known), known != null && validated(known))));
+            if (manager == null) return;
+            class PhysicalCallback extends ConnectivityManager.NetworkCallback {
+                final PhysicalCandidates<android.net.Network> candidates;
+
+                PhysicalCallback(PhysicalCandidates<android.net.Network> candidates) {
+                    this.candidates = candidates;
                 }
+
+                @Override public void onAvailable(android.net.Network network) {
+                    worker.execute(() -> {
+                        if (candidates != null) candidates.available(network);
+                        else networkCallbacks.reportedAvailable(network.toString());
+                        // Pre-O only: an initial capabilities event is not guaranteed. Read on
+                        // the worker, never synchronously inside a ConnectivityManager callback.
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                            NetworkCapabilities initial = null;
+                            try { initial = manager.getNetworkCapabilities(network); }
+                            catch (RuntimeException ignored) { /* Wait for capabilities. */ }
+                            if (initial != null) capabilities(network, initial);
+                        }
+                    });
+                }
+
                 @Override public void onCapabilitiesChanged(android.net.Network network,
                         NetworkCapabilities caps) {
+                    worker.execute(() -> capabilities(network, caps));
+                }
+
+                private void capabilities(android.net.Network network, NetworkCapabilities caps) {
+                    boolean nonVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
                     boolean internet = hasInternet(caps);
                     boolean portal = captive(caps);
                     boolean valid = validated(caps);
-                    worker.execute(() -> applyNetwork(network, networkCallbacks.capabilities(
-                            network.toString(), internet, portal, valid)));
+                    if (candidates != null)
+                        candidates.capabilities(network, nonVpn, internet, portal, valid);
+                    else applyNetwork(network, networkCallbacks.reportedCapabilities(
+                            network.toString(), nonVpn, internet, portal, valid));
                 }
+
                 @Override public void onLinkPropertiesChanged(android.net.Network network,
                         android.net.LinkProperties properties) {
                     var addresses = new java.util.TreeSet<String>();
                     for (var address : properties.getLinkAddresses())
                         addresses.add(address.getAddress().getHostAddress());
-                    worker.execute(() -> applyNetwork(network,
-                            networkCallbacks.linkAddresses(network.toString(), addresses)));
+                    worker.execute(() -> {
+                        if (candidates != null) candidates.addresses(network, addresses);
+                        else applyNetwork(network, networkCallbacks.reportedLinkAddresses(
+                                network.toString(), addresses));
+                    });
                 }
+
                 @Override public void onLost(android.net.Network network) {
-                    worker.execute(() -> applyNetwork(network, networkCallbacks.lost(
-                            network.toString(), SystemClock.elapsedRealtime())));
+                    worker.execute(() -> {
+                        if (candidates != null) candidates.lost(network);
+                        else applyNetwork(network, networkCallbacks.reportedLost(
+                                network.toString(), SystemClock.elapsedRealtime()));
+                    });
+                }
+            }
+
+            NetworkRequest physicalRequest;
+            try {
+                physicalRequest = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build();
+            } catch (RuntimeException unavailable) {
+                manager.registerDefaultNetworkCallback(new PhysicalCallback(null));
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    manager.registerBestMatchingNetworkCallback(physicalRequest,
+                            new PhysicalCallback(null), new Handler(Looper.getMainLooper()));
+                    return;
+                } catch (RuntimeException unavailable) {
+                    log("physical_network_request_unavailable");
+                }
+            }
+
+            // Default-only callbacks stop observing the displaced Wi-Fi once our VPN becomes
+            // the UID default. Listen passively to each non-VPN candidate instead. No request
+            // for a new network, radio activation, process binding or guessed underlying hint.
+            var candidates = new PhysicalCandidates<android.net.Network>(
+                    networkCallbacks, this::applyNetwork, SystemClock::elapsedRealtime);
+            passiveNetworkFallback = true;
+            try {
+                manager.registerNetworkCallback(physicalRequest, new PhysicalCallback(candidates));
+            } catch (RuntimeException unavailable) {
+                passiveNetworkFallback = false;
+                manager.registerDefaultNetworkCallback(new PhysicalCallback(null));
+                return;
+            }
+            manager.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(android.net.Network network) {
+                    worker.execute(() -> candidates.preferred(network));
+                }
+
+                @Override public void onLost(android.net.Network network) {
+                    worker.execute(() -> candidates.preferenceLost(network));
                 }
             });
         } catch (RuntimeException unavailable) {
-            // Stall detection below still works without change notifications.
+            // If preference registration failed, the passive observer remains authoritative.
+            log("network_callback_unavailable");
         }
     }
 
@@ -999,6 +1244,9 @@ public final class ClientApplication extends Application implements Tunnel {
      * ({@link NetworkCallbacks}, unit-tested) with the Android objects held here.
      */
     private void applyNetwork(android.net.Network network, NetworkCallbacks.Outcome out) {
+        // Invalidate immediately on loss, portal or INTERNET withdrawal. A result can arrive
+        // before the next tick, even after this same Network becomes usable again.
+        if (!physical.usable() && out.publishState) deadPeer.pathInterrupted();
         if (out.log != null) log(out.log, out.logDetail);
         if (out.cancelLossTimer && lossCheck != null) lossCheck.cancel(false);
         if (out.cancelLossTimer) lossCheck = null;
@@ -1010,8 +1258,12 @@ public final class ClientApplication extends Application implements Tunnel {
                     NetworkCallbacks.LOSS_TIMER_MS, TimeUnit.MILLISECONDS);
         if (out.pathChanged) networkPathChanged();
         if (out.settleWatch) scheduleWatch(TunnelWatchdog.SETTLE_MS);
+        long before = supervisor.attemptSequence();
         if (out.evaluateRecovery) evaluateRecovery();
-        if (out.freshSignal) freshSignal("network");
+        if (out.freshSignal) {
+            freshSignal("network", before); // enforces expiry before asking renewal to recheck
+            if (physical.usable() && tunnelUpNow()) renewer.pathRestored();
+        }
         if (out.publishState) publishState();
     }
 
@@ -1050,15 +1302,16 @@ public final class ClientApplication extends Application implements Tunnel {
      * Never throws.
      */
     private void applyUnderlying() {
-        if (!underlyingStale) return;
+        if (!underlyingStale || passiveNetworkFallback) return;
         android.net.Network network = defaultNetwork;
         VpnService service = protector;
         if (!tunnelUpNow() || network == null || !physical.usable()) return; // stays stale
-        underlyingStale = false;
         if (service == null) { log("underlying_skipped", "no_service"); return; }
         try {
-            service.setUnderlyingNetworks(new android.net.Network[] {network});
-            log("underlying_set");
+            if (service.setUnderlyingNetworks(new android.net.Network[] {network})) {
+                underlyingStale = false; // retry transient failures on the next regular tick
+                log("underlying_set");
+            } else log("underlying_failed");
         } catch (RuntimeException failed) {
             log("underlying_failed"); // Display only; the tunnel's own socket is unaffected.
         }
@@ -1067,15 +1320,21 @@ public final class ClientApplication extends Application implements Tunnel {
     /** Worker thread. Recreates a stalled tunnel in place; fail-closed if that fails. */
     private void watchTunnel() {
         try {
+            if (window.closing) {
+                stopAutomaticWindow(pendingStopReason, "native_disconnect");
+                return;
+            }
             enforceDeadline();
+            if (window.closing) return;
             long now = SystemClock.elapsedRealtime();
             boolean up = provider != null && deadline > 0 && provider.isUp();
             if (!up) { watchdog.tunnelDown(); watchTick = null; publishState(); return; }
             armWatch(WATCH_MS);
             if (!watchdog.running()) watchdog.tunnelUp(now);
-            long handshake = provider.lastHandshakeSeconds();
+            long handshake = provider.lastHandshakeEpochMillis();
             long wallMs = System.currentTimeMillis();
-            handshakes.observe(handshake, wallMs / 1000);
+            now = SystemClock.elapsedRealtime();
+            handshakes.observe(handshake / 1000, wallMs / 1000);
             observeAlwaysOn(protector, true); // ADR-141: meaningful only while up.
             long age = handshakeClock.ageMs(handshake, wallMs, now); // ADR-160: monotonic
 
@@ -1117,20 +1376,35 @@ public final class ClientApplication extends Application implements Tunnel {
      * if that fails.
      */
     private void restartTunnel() {
+        boolean restarted;
         try {
             // ADR-146: restart first, then set the underlying network (establish() may clear it).
             // TODO: verify on a real device that establish() clears the underlying network and
             // that this order is correct (ADR-146).
             provider.restartInPlace();
-            tunnelRestarts++;
-            underlyingStale = true; // ADR-146: the new interface has no underlying network.
-            applyUnderlying();
-            schedulePendingWatch(SystemClock.elapsedRealtime());
-            publishState();
-            recheckStateSoon(); // ADR-151: the restart's handshake ends "network_changed" at once.
+            restarted = provider.isUp();
         } catch (Exception | LinkageError failed) {
+            log("watchdog_restart_failed", "sdk");
             giveUpWindow("native_restart_failed");
+            return;
         }
+        if (!restarted) {
+            log("watchdog_restart_failed", "not_up");
+            giveUpWindow("native_restart_failed");
+            return;
+        }
+        // The socket has been recreated. Do not let a display or scheduling failure tear it down.
+        long completed = SystemClock.elapsedRealtime();
+        watchdog.restartCompleted(completed);
+        deadPeer.pathInterrupted(); // a late result belongs to the old socket
+        tunnelRestarts++;
+        underlyingStale = true; // ADR-146: the new interface has no underlying network.
+        enforceDeadline(); // establish() may have occupied the worker through expiry
+        if (window.closing || !tunnelUpNow()) return;
+        applyUnderlying();
+        schedulePendingWatch(SystemClock.elapsedRealtime());
+        publishState();
+        recheckStateSoon(); // ADR-151: the restart's handshake ends "network_changed" at once.
     }
 
     /**
@@ -1138,10 +1412,33 @@ public final class ClientApplication extends Application implements Tunnel {
      * one. The same path for the watchdog's new-lease step, a failed restart and the probe ladder.
      */
     private void giveUpWindow(String why) {
-        try { stop(); } catch (Exception ignored) { /* Already down. */ }
+        stopAutomaticWindow(why, "native_watchdog_restart");
+    }
+
+    private String pendingStopReason;
+
+    /** Do not tell the supervisor or UI that a live/unknown handle went down. No new
+     * session, renewal or socket restart until the local stop is confirmed. */
+    private void stopAutomaticWindow(String why, String stage) {
+        try {
+            stop();
+        } catch (Exception | LinkageError failure) {
+            if (deadline > 0) {
+                window.closing = true;
+                pendingStopReason = why;
+                reason = "native_disconnect_failed";
+                failedAt("native_disconnect");
+                log("stop_unconfirmed");
+                deadPeer.pathInterrupted();
+                long left = deadline - SystemClock.elapsedRealtime();
+                armWatch(left > 0 ? Math.min(WATCH_MS, left) : WATCH_MS);
+                publishState();
+                return;
+            }
+            // A post-cleanup notification failed after the fence was already cleared.
+        }
         reason = why;
-        failedAt("native_watchdog_restart");
-        watchdog.tunnelDown();
+        failedAt(stage);
         stopped(why);
     }
 
@@ -1156,6 +1453,54 @@ public final class ClientApplication extends Application implements Tunnel {
             }
         } catch (RuntimeException | LinkageError ignored) { /* Advisory unavailable. */ }
         return new long[] {transfer, received};
+    }
+
+    /** Worker thread. Scheduling the endpoint read never blocks native renewal or recovery. */
+    void measureTrafficRate(java.util.function.Consumer<TrafficRateSample.Result> receive) {
+        if (trafficRatePending) {
+            receive.accept(TrafficRateSample.Result.status("busy"));
+            return;
+        }
+        try {
+            if (connectionState().kind != ConnectionState.Kind.CONNECTED) {
+                receive.accept(TrafficRateSample.Result.status("not_connected"));
+                return;
+            }
+            final var start = trafficRateReading();
+            if (start == null) {
+                receive.accept(TrafficRateSample.Result.status("unavailable"));
+                return;
+            }
+            trafficRatePending = true;
+            worker.schedule(() -> {
+                TrafficRateSample.Result answer;
+                try {
+                    answer = TrafficRateSample.compare(start, trafficRateReading());
+                } catch (RuntimeException | LinkageError failure) {
+                    answer = TrafficRateSample.Result.status("interrupted");
+                } finally {
+                    trafficRatePending = false;
+                }
+                receive.accept(answer);
+            }, TrafficRateSample.SAMPLE_MS, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException | LinkageError unavailable) {
+            trafficRatePending = false;
+            receive.accept(TrafficRateSample.Result.status("unavailable"));
+        }
+    }
+
+    private TrafficRateSample.Reading trafficRateReading() {
+        final long commandGeneration = generation.get();
+        if (window.connection == null || window.runtime == null || windowUpAt < 0
+                || provider == null || connectionState().kind != ConnectionState.Kind.CONNECTED) {
+            return null;
+        }
+        var pair = provider.directionalBytes();
+        if (pair == null || generation.get() != commandGeneration || !tunnelUpNow()) return null;
+        var fence = new TrafficRateSample.Fence(commandGeneration, windowUpAt, tunnelRestarts,
+                lastNetworkChangeAt, window.connection, window.runtime);
+        return new TrafficRateSample.Reading(fence, SystemClock.elapsedRealtime(),
+                pair.received(), pair.sent());
     }
 
     /**
@@ -1173,9 +1518,9 @@ public final class ClientApplication extends Application implements Tunnel {
     /** ADR-148, worker thread: the probe's result and the escalation step it leads to. */
     private void probeFinished(long id, DeadPeerWatch.ProbeResult result, String code) {
         try {
+            if (!physical.usable() || !deadPeer.acceptsProbe(id) || !tunnelUpNow()) return;
             log("probe_" + result.name().toLowerCase(java.util.Locale.ROOT), code);
             var action = deadPeer.probeResult(SystemClock.elapsedRealtime(), id, result);
-            if (!tunnelUpNow()) return; // the window ended meanwhile; nothing to escalate
             if (action != DeadPeerWatch.Action.NONE) {
                 escalate(action);
                 return;
@@ -1217,6 +1562,7 @@ public final class ClientApplication extends Application implements Tunnel {
 
     /** ADR-122: check again when a pending network trigger may act (not only on the 15 s tick). */
     private void schedulePendingWatch(long now) {
+        if (!physical.usable()) return; // no 2 s polling loop; usability re-arms the watch
         long delay = watchdog.pendingNetworkDelayMs(now);
         if (delay >= 0) scheduleWatch(Math.max(delay + 500, 2_000));
     }
@@ -1227,45 +1573,138 @@ public final class ClientApplication extends Application implements Tunnel {
         pendingCheck = worker.schedule(this::watchTunnel, delayMs, TimeUnit.MILLISECONDS);
     }
 
+    /** Worker only. No UI engine means the existing protected restore owner can take this tap. */
+    String beginQuickStart(QuickLaunch.Tap tap) {
+        try {
+            if (!ensureNative() || vault == null) return "state";
+            if (quickOccupied() || quickStarting) return "ignore";
+            String saved = vault.read("session");
+            if (saved == null) return "auth";
+            var session = new org.json.JSONObject(saved);
+            if (session.getString("refresh_token").isBlank()) return "auth";
+            ProtectedApiRelay.validateApiOrigin(URI.create(session.getString("origin")));
+            if (VpnProfileSettings.selectedNode(this) == null) return "server";
+            if (ConnectionSupervisor.terminal(supervisor.lastStop())) {
+                switch (supervisor.stopCategory()) {
+                    case "auth_rejected": return "auth";
+                    case "quota_exhausted": return "quota";
+                    case "invalid_config": return "server";
+                }
+            }
+            String needed = QuickActions.consent(this);
+            if (needed != null) return needed;
+            if (!tap.admit(generation.get(), SystemClock.elapsedRealtime(),
+                    QuickActions.unlocked(this), quickOccupied())) return "ignore";
+        } catch (Exception | LinkageError unavailable) {
+            return "state";
+        }
+        quickPending = tap;
+        quickStarting = true;
+        try {
+            var restore = EngineAssembly.recoveryIntent(this);
+            if (restore == null) throw new IllegalStateException("vpn_restore_unavailable");
+            if ((Build.VERSION.SDK_INT >= 26 ? startForegroundService(restore) : startService(restore))
+                    == null) throw new IllegalStateException();
+        } catch (RuntimeException refused) {
+            quickPending = null;
+            quickStarting = false;
+            return "refused";
+        }
+        log("quick_action", "headless");
+        publishState();
+        worker.schedule(() -> {
+            if (quickPending != tap || !quickStarting) return;
+            // Retain a cancelled ticket until the late callback; never replay a timed-out tap.
+            quickStarting = false;
+            quickFailure("timeout");
+            publishState();
+        }, QuickTileRequest.VALID_MS, TimeUnit.MILLISECONDS);
+        return "accepted";
+    }
+
+    private boolean quickOccupied() {
+        return uiAttached || uiForeground || supervisor.desired() || wantsConnected(this)
+                || restoreBootstrapping || recoveryEngine != null || deadline > 0
+                || provider == null || provider.isUp();
+    }
+
+    private void quickFailure(String code) {
+        log("quick_failed", code);
+        String text = switch (ConnectionSupervisor.category(code)) {
+            case "auth_rejected" -> "Войдите в DetourVPN для подключения.";
+            case "quota_exhausted" -> "Проверьте баланс трафика в DetourVPN.";
+            case "permission_revoked" -> "Подтвердите разрешение VPN в DetourVPN.";
+            case "invalid_config" -> "Проверьте выбранный сервер в DetourVPN.";
+            default -> "Не удалось включить VPN. Проверьте подключение в DetourVPN.";
+        };
+        mainThread.post(() -> {
+            if (QuickActions.unlocked(this)) android.widget.Toast.makeText(this, text,
+                    android.widget.Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private boolean currentService(VpnService service) {
+        return service != null && service == protector
+                && EngineAssembly.usable(service);
+    }
+
     void startAlwaysOnRecovery(VpnService service) {
         worker.execute(() -> {
-            if (recoveryEngine != null) {
-                if (recoveryService != service && service != null) service.stopSelf();
+            if (!currentService(service)) return;
+            if (window.closing) return;
+            if (recoveryEngine != null || restoreBootstrapping || tunnelUpNow()) {
+                if (!tunnelUpNow() && recoveryService != service) service.stopSelf();
                 return;
             }
+            QuickLaunch.Tap tap = quickPending;
+            quickPending = null;
             recoveryService = service;
             try {
+                // No tap survives a process death. A sticky or delayed start needs a live wish.
+                if (tap == null && !restoreWanted()) {
+                    recoveryService = null;
+                    service.stopSelf();
+                    return;
+                }
                 ensureNative(); // ADR-155: a failed init at process start is tried again.
-                if (service == null || VpnService.prepare(this) != null || vault == null
-                        || provider == null) {
+                if (tap != null && (!quickStarting || !tap.admit(generation.get(),
+                        SystemClock.elapsedRealtime(), QuickActions.unlocked(this), quickOccupied())
+                        || QuickActions.consent(this) != null)) {
+                    quickStarting = false;
+                    recoveryService = null;
+                    if (!tunnelUpNow()) service.stopSelf();
+                    publishState();
+                    return;
+                }
+                if (VpnService.prepare(this) != null) {
+                    consentRevoked();
+                    throw new IllegalStateException("vpn_revoked");
+                }
+                if (vault == null || provider == null) {
                     throw new IllegalStateException("recovery_unavailable");
                 }
                 // ADR-149 (R6): no Lockdown read here. Before establish() Android answers false
                 // whatever the setting is; beginWindow() reads it once the tunnel is up.
                 String saved = vault.read("session");
-                if (saved == null) throw new IllegalStateException("session_missing");
+                if (saved == null) {
+                    if (supervisor.recoveryFailed("session_missing")) setWantsConnected(this, false);
+                    throw new IllegalStateException("session_missing");
+                }
                 var session = new org.json.JSONObject(saved);
                 URI origin = URI.create(session.getString("origin"));
                 protectedRelay = ProtectedApiRelay.forApiOrigin(service, origin);
                 recoveryService = service;
 
-                FlutterEngine engine = new FlutterEngine(this);
-                GeneratedPluginRegistrant.registerWith(engine);
-                MethodChannel channel = new MethodChannel(
-                        engine.getDartExecutor().getBinaryMessenger(), "project.vpn/tunnel.v1");
-                channel.setMethodCallHandler(this::handleRecoveryCall);
-                recoveryChannel = channel;
-                recoveryEngine = engine;
                 // ADR-144: the engine owns recovery while it brings its first tunnel up, bounded.
                 restoreBootstrapping = true;
+                Object owner = new Object();
+                bootstrapOwner = owner;
                 if (bootstrapTimeout != null) bootstrapTimeout.cancel(false);
-                bootstrapTimeout = worker.schedule(() -> restoreBootstrapTimedOut(engine),
+                bootstrapTimeout = worker.schedule(() -> restoreBootstrapTimedOut(owner),
                         ConnectionSupervisor.RESTORE_BOOTSTRAP_MS, TimeUnit.MILLISECONDS);
-                log("restore_engine_start");
-                String bundle = FlutterInjector.instance().flutterLoader().findAppBundlePath();
-                engine.getDartExecutor().executeDartEntrypoint(
-                        new DartExecutor.DartEntrypoint(bundle, "alwaysOnRecoveryMain"));
+                mainThread.post(() -> launchRestoreEngine(owner));
             } catch (Exception | LinkageError failure) {
+                if (quickStarting) quickFailure("start");
                 failedAt("native_restore");
                 log("restore_engine_failed", "start");
                 stopAlwaysOnRecovery();
@@ -1274,12 +1713,59 @@ public final class ClientApplication extends Application implements Tunnel {
         });
     }
 
+    /** Flutter engine construction, plugin registration and Dart launch belong to the main looper. */
+    private void launchRestoreEngine(Object owner) {
+        if (bootstrapOwner != owner) return;
+        FlutterEngine created = null;
+        try {
+            created = new FlutterEngine(this);
+            final FlutterEngine engine = created;
+            var channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(),
+                    "project.vpn/tunnel.v1");
+            channel.setMethodCallHandler((call, result) -> handleRecoveryCall(engine, call, result));
+            worker.execute(() -> {
+                if (bootstrapOwner != owner || !currentService(recoveryService)
+                        || (!quickStarting && !restoreWanted())) {
+                    mainThread.post(engine::destroy);
+                    if (bootstrapOwner == owner) failRestoreLaunch(owner);
+                    return;
+                }
+                recoveryChannel = channel;
+                recoveryEngine = engine;
+                mainThread.post(() -> {
+                    if (bootstrapOwner != owner || recoveryEngine != engine) return;
+                    try {
+                        log("restore_engine_start");
+                        String bundle = FlutterInjector.instance().flutterLoader().findAppBundlePath();
+                        engine.getDartExecutor().executeDartEntrypoint(
+                                new DartExecutor.DartEntrypoint(bundle, "alwaysOnRecoveryMain"));
+                    } catch (RuntimeException | LinkageError failure) {
+                        worker.execute(() -> failRestoreLaunch(owner));
+                    }
+                });
+            });
+        } catch (RuntimeException | LinkageError failure) {
+            worker.execute(() -> failRestoreLaunch(owner));
+            if (created != null) created.destroy();
+        }
+    }
+
+    private void failRestoreLaunch(Object owner) {
+        if (bootstrapOwner != owner) return;
+        if (quickStarting) quickFailure("start");
+        failedAt("native_restore");
+        log("restore_engine_failed", "start");
+        stopAlwaysOnRecovery();
+        evaluateRecovery();
+    }
+
     /**
      * ADR-144, worker thread. A restore engine that has not reported its first result in time is
      * treated like a failed bootstrap, so a hung engine can never hold recovery forever.
      */
-    private void restoreBootstrapTimedOut(FlutterEngine engine) {
-        if (recoveryEngine != engine || !restoreBootstrapping) return;
+    private void restoreBootstrapTimedOut(Object owner) {
+        if (bootstrapOwner != owner || !restoreBootstrapping) return;
+        if (quickStarting) quickFailure("timeout");
         log("restore_engine_failed", "timeout");
         failedAt("native_restore");
         bootstrapEnded();
@@ -1288,10 +1774,10 @@ public final class ClientApplication extends Application implements Tunnel {
         evaluateRecovery();
     }
 
-    private void handleRecoveryCall(MethodCall call, MethodChannel.Result result) {
+    private void handleRecoveryCall(FlutterEngine sender, MethodCall call, MethodChannel.Result result) {
         // ADR-121: after a hand-over to the UI, the old engine may still be finishing a call; it
         // must not be able to stop or move the tunnel the UI now owns.
-        if (recoveryEngine == null) {
+        if (sender != recoveryEngine) {
             result.error("restore_detached", "Операция VPN не выполнена", null);
             return;
         }
@@ -1301,9 +1787,11 @@ public final class ClientApplication extends Application implements Tunnel {
             String code = failed != null && failed.matches("[a-z_]{1,64}") ? failed : "recovery_failed";
             result.success(null);
             worker.execute(() -> {
+                if (sender != recoveryEngine || quickClosing == sender) return;
+                if (quickStarting) quickFailure(code);
                 log("restore_engine_failed", code);
                 bootstrapEnded();
-                failedAt("native_restore");
+                failedAt(ConnectionSupervisor.restoreFailureStage(code));
                 stopAlwaysOnRecovery();
                 if (supervisor.recoveryFailed(code)) setWantsConnected(this, false);
                 evaluateRecovery();
@@ -1313,6 +1801,7 @@ public final class ClientApplication extends Application implements Tunnel {
         if (call.method.equals("bootstrapComplete")) {
             result.success(null);
             worker.execute(() -> {
+                if (sender != recoveryEngine || quickClosing == sender) return;
                 bootstrapEnded(); // ADR-144: from now on it owns recovery only while its tunnel is up.
                 log("restore_engine_up");
                 endIdleRestoreEngine();
@@ -1328,15 +1817,22 @@ public final class ClientApplication extends Application implements Tunnel {
             result.notImplemented();
             return;
         }
-        final long generation = call.method.equals("disconnect")
-                ? this.generation.incrementAndGet() : this.generation.get();
+        final long submittedGeneration = this.generation.get();
         final long submittedAt = SystemClock.elapsedRealtime();
         worker.execute(() -> {
             try {
+                if (sender != recoveryEngine) throw new IllegalStateException("restore_detached");
+                if (quickClosing == sender && !java.util.Set.of("disconnect", "sessionRead",
+                        "sessionWrite", "protectedRelayRead").contains(call.method))
+                    throw new IllegalStateException("restore_closing");
+                // The worker serializes detach and ownership changes. An old sender must
+                // never advance its successor's command fence while awaiting dispatch.
+                final long generation = call.method.equals("disconnect")
+                        ? this.generation.incrementAndGet() : submittedGeneration;
                 Object value = null;
                 switch (call.method) {
                     case "startNativeRenewal":
-                        if (generation != this.generation.get() || provider == null
+                        if (window.closing || generation != this.generation.get() || provider == null
                                 || !provider.isUp() || deadline <= 0)
                             throw new IllegalStateException();
                         if (!RenewalOwner.nativeMayStart(true, recoveryEngine != null, lockdown,
@@ -1366,8 +1862,7 @@ public final class ClientApplication extends Application implements Tunnel {
                         break;
                     }
                     case "nodeRead":
-                        value = getSharedPreferences("connection", MODE_PRIVATE)
-                                .getString("selected_node", null);
+                        value = VpnProfileSettings.selectedNode(this);
                         break;
                     case "failoverRead":
                         // ADR-148: one-shot; set only by the opted-in probe ladder.
@@ -1386,7 +1881,10 @@ public final class ClientApplication extends Application implements Tunnel {
                                 call.argument("transcript"));
                         break;
                     case "snapshot":
-                        value = snapshot();
+                        // This engine is the restore owner, not a UI waiting for somebody else.
+                        var own = snapshot();
+                        own.put("restoreActive", false);
+                        value = own;
                         break;
                     case "disconnect": {
                         boolean wasUp = tunnelUpNow();
@@ -1394,7 +1892,7 @@ public final class ClientApplication extends Application implements Tunnel {
                         // ADR-144: after its bootstrap, the restore engine dropping its tunnel
                         // (a failed renewal, a lost lease) ends that engine; native owns recovery
                         // from here, since the engine's Dart timers sleep in Doze.
-                        if (wasUp && !restoreBootstrapping) {
+                        if (wasUp && !restoreBootstrapping && quickClosing == null) {
                             reason = "restore_stopped";
                             stopped(reason);
                         }
@@ -1412,6 +1910,10 @@ public final class ClientApplication extends Application implements Tunnel {
                         break;
                     case "connectWindow":
                         Number duration = call.argument("remainingMs");
+                        if (!currentService(recoveryService) || (!quickStarting && !restoreWanted()))
+                            throw new IllegalStateException("restore_detached");
+                        if (quickStarting && (!QuickActions.unlocked(this) ||
+                                QuickActions.consent(this) != null)) throw new IllegalStateException();
                         if (duration == null || duration.longValue() <= 0 || duration.longValue() > WindowDeadline.MAX_MS
                                 || generation != this.generation.get() || provider.isUp()
                                 || VpnService.prepare(this) != null)
@@ -1425,10 +1927,15 @@ public final class ClientApplication extends Application implements Tunnel {
                         prepareWindow();
                         try {
                             provider.connect(config);
-                            if (generation != this.generation.get()
+                            if (generation != this.generation.get() || !currentService(recoveryService)
+                                    || (!quickStarting && !restoreWanted())
                                     || SystemClock.elapsedRealtime() >= deadline) {
                                 stop();
                                 throw new IllegalStateException();
+                            }
+                            if (quickStarting) {
+                                setWantsConnected(this, true);
+                                supervisor.userConnected();
                             }
                             beginWindow();
                         } catch (Exception failure) {
@@ -1518,6 +2025,7 @@ public final class ClientApplication extends Application implements Tunnel {
      * keeps the tunnel and the VPN service. Worker thread. True if the tunnel is still up.
      */
     boolean detachRestoreForUi() {
+        if (quickClosing != null) return false;
         cancelRestoreWake();
         FlutterEngine engine = recoveryEngine;
         if (engine == null) return false;
@@ -1534,6 +2042,7 @@ public final class ClientApplication extends Application implements Tunnel {
     }
 
     private void stopAlwaysOnRecovery() {
+        quickClosing = null;
         bootstrapEnded();
         cancelRestoreWake();
         try { stop(); } catch (Exception ignored) { reason = "native_disconnect_failed"; failedAt("native_disconnect"); }
@@ -1555,36 +2064,56 @@ public final class ClientApplication extends Application implements Tunnel {
                 .getBoolean("resume_connected", false);
     }
 
+    /** Main thread: close the restore gate before the worker gets its turn. */
+    void sealUserStop() {
+        getSharedPreferences("connection", MODE_PRIVATE).edit()
+                .putBoolean("resume_connected", false).remove("resume_since_ms").apply();
+    }
+
+    /** Worker only. Flush before acknowledging stop or handing the tunnel to the background. */
     static void setWantsConnected(android.content.Context context, boolean value) {
-        context.getSharedPreferences("connection", MODE_PRIVATE).edit()
-                .putBoolean("resume_connected", value).apply();
+        var edit = context.getSharedPreferences("connection", MODE_PRIVATE).edit()
+                .putBoolean("resume_connected", value);
+        if (value) edit.putLong("resume_since_ms", System.currentTimeMillis());
+        else edit.remove("resume_since_ms");
+        if (!edit.commit() && context instanceof ClientApplication app)
+            app.log("intent_write_failed");
     }
 
     void stopAlwaysOnService(VpnService service) {
         worker.execute(() -> {
+            // GoBackend calls stopSelf() on DOWN. Do not tear down the relay and Dart owner
+            // before the bounded close has settled the old row (or reported an unknown outcome).
+            if (quickClosing != null && recoveryService == service) return;
             // Lost VPN consent (another VPN app took over, or the user revoked it in Settings)
             // is a wanted stop: never restore it on the next boot or restart.
-            boolean revoked = VpnService.prepare(this) != null;
-            if (revoked) {
-                setWantsConnected(this, false);
-                renewer.stop();
-                reason = "vpn_revoked";
-                failedAt("android_vpn_permission");
-                supervisor.tunnelDown(reason);
-                log("vpn_revoked");
+            if (protector != null && protector != service && tunnelUpNow()) return;
+            boolean revoked = EngineAssembly.revoked(service);
+            if (!revoked && supervisor.desired()) {
+                try { revoked = VpnService.prepare(this) != null; }
+                catch (RuntimeException unavailable) { log("consent_unknown"); }
             }
+            if (revoked) consentRevoked();
             // ADR-144 (R7): the service went away while a window was still held and nobody here
             // stopped it (every own stop clears the deadline first, on this thread). Before, a
             // UI-started tunnel that died this way waited for its deadline (up to 15 min).
             boolean diedWithWindow = deadline > 0 && (provider == null || !provider.isUp());
             boolean restoreService = service != null && recoveryService == service;
-            if (!restoreService && !diedWithWindow) return;
+            if (window.closing && !diedWithWindow) return; // still awaiting local teardown
+            if (!restoreService && !diedWithWindow) {
+                if (revoked) {
+                    updateDozeAids();
+                    publishState();
+                }
+                return;
+            }
             cancelRestoreWake();
             generation.incrementAndGet();
             renewer.stop();
             releaseCpu();
             setDeadline(0);
             window.clear();
+            pendingStopReason = null;
             if (restoreService) {
                 bootstrapEnded();
                 recoveryChannel = null;
@@ -1632,6 +2161,8 @@ public final class ClientApplication extends Application implements Tunnel {
         var packages = ClientProfile.packagesForMode(stored, selectedPackages(), getPackageName());
         // User DNS choice (ADR-106). Unset = the profile's own DNS, as before. Applied at connect time.
         String dns = DnsChoice.storedOrNull(preferences.getString("dns", null));
+        if (provider.capabilities().contains("domain-routing.v1"))
+            return Profile.parse(DnsChoice.applyToConfigText(text, dns), key);
         return ClientProfile.parse(DnsChoice.applyToConfigText(text, dns), key, packages,
                 ClientProfile.routingModeFor(stored));
     }
@@ -1643,7 +2174,7 @@ public final class ClientApplication extends Application implements Tunnel {
     long[] renewalView(long appGeneration) throws Exception {
         java.util.concurrent.Future<long[]> view = worker.submit(() -> {
             enforceDeadline();
-            if (generation.get() != appGeneration || provider == null || !provider.isUp()
+            if (window.closing || generation.get() != appGeneration || provider == null || !provider.isUp()
                     || deadline <= 0)
                 throw new IllegalStateException();
             long traffic = -1;
@@ -1682,15 +2213,18 @@ public final class ClientApplication extends Application implements Tunnel {
     }
 
     /** ADR-136, worker thread: true while a headless restore engine is alive (it owns renewal). */
-    boolean restoreEngineAlive() { return recoveryEngine != null; }
+    boolean restoreEngineAlive() { return recoveryEngine != null || restoreBootstrapping || quickStarting; }
 
     void stop() throws Exception {
         renewer.stop();
         cancelRestoreWake();
         releaseCpu();
-        if (provider != null) provider.disconnect();
+        if (provider != null && !ProviderStop.confirmed(provider::disconnect, provider::isUp))
+            throw new IllegalStateException("native_disconnect_failed");
         setDeadline(0);
         window.clear();
+        pendingStopReason = null;
+        if ("native_disconnect_failed".equals(reason)) reason = "";
         windowUpAt = -1;
         forgetWindowWatch(); // ADR-153
         publishState();
@@ -1699,18 +2233,20 @@ public final class ClientApplication extends Application implements Tunnel {
         if (provider == null) throw new IllegalStateException();
         enforceDeadline();
         boolean up = provider.isUp();
-        long handshake = up ? provider.lastHandshakeSeconds() : 0;
-        long now = System.currentTimeMillis() / 1000;
-        handshakes.observe(handshake, now);
-        // ADR-160: monotonic age; -1 when none or unknown.
-        long handshakeAge = handshakeClock.ageSeconds(handshake, System.currentTimeMillis(),
-                SystemClock.elapsedRealtime());
+        long handshake = up ? provider.lastHandshakeEpochMillis() : 0;
+        long wallMs = System.currentTimeMillis();
+        long sampledAt = SystemClock.elapsedRealtime();
+        handshakes.observe(handshake / 1000, wallMs / 1000);
+        // Compare an unrounded monotonic age and path age at the same sample instant.
+        long handshakeAgeMs = handshakeClock.ageMs(handshake, wallMs, sampledAt);
+        long handshakeAge = HandshakeClock.seconds(handshakeAgeMs);
         // ADR-127: a usable physical network (INTERNET, no captive portal); validation separate.
         boolean network = physical.usable();
         Map<String, Object> value = new HashMap<>();
         value.put("up", up); value.put("network", network);
         value.put("networkValidated", physical.validated());
         value.put("handshakeAge", handshakeAge);
+        value.put("handshakeAgeMs", handshakeAgeMs);
         value.put("remainingMs", Math.max(0, deadline - SystemClock.elapsedRealtime()));
         long transfer = -1;
         long received = -1;
@@ -1729,11 +2265,13 @@ public final class ClientApplication extends Application implements Tunnel {
         boolean stalled = up && deadPeer.stalled(nowElapsed);
         value.put("reason", reason);
         value.put("nativeRenewal", renewer.active());
+        Long renewalLead = renewer.statusRenewLeadMs();
+        if (renewalLead != null) value.put("nativeRenewLeadMs", renewalLead);
         value.put("handshakeSeen", handshakes.seen());
-        value.put("restoreActive", recoveryEngine != null);
+        value.put("restoreActive", restoreEngineAlive());
         // ADR-122: a handshake older than the last network change does not prove the new path.
-        value.put("networkChangeAgeMs", lastNetworkChangeAt < 0 ? -1L
-                : SystemClock.elapsedRealtime() - lastNetworkChangeAt);
+        long changeAge = lastNetworkChangeAt < 0 ? -1L : sampledAt - lastNetworkChangeAt;
+        value.put("networkChangeAgeMs", changeAge);
         // ADR-117: the fenced window identity, so a restarted UI can adopt this tunnel. Values the
         // app already received from the API; no key or token.
         if (up && deadline > 0 && window.connection != null) {
@@ -1742,14 +2280,12 @@ public final class ClientApplication extends Application implements Tunnel {
         }
         value.put("tunnelRestarts", (long) tunnelRestarts);
         // ADR-124/128: additive, authoritative native state. Codes only; no endpoint or key.
-        long changeAge = lastNetworkChangeAt < 0 ? -1 : SystemClock.elapsedRealtime() - lastNetworkChangeAt;
-        boolean afterChange = handshakeAge >= 0 && (changeAge < 0 || handshakeAge * 1000 < changeAge);
+        boolean afterChange = handshakeAgeMs >= 0 && (changeAge < 0 || handshakeAgeMs < changeAge);
         boolean tunnelUp = up && deadline > 0;
         value.put("desiredConnected", supervisor.desired());
         value.put("transport", ConnectionSupervisor.transport(supervisor.desired(), tunnelUp,
                 false, network, afterChange && handshakeAge <= 180,
-                watchdog.awaitingNetworkProof(SystemClock.elapsedRealtime(),
-                        handshakeAge < 0 ? -1 : handshakeAge * 1000), stalled));
+                window.closing || watchdog.awaitingNetworkProof(sampledAt, handshakeAgeMs), stalled));
         value.put("evidence", ConnectionSupervisor.evidence(tunnelUp, handshakeAge, afterChange, flowing));
         value.put("failureCategory", ConnectionSupervisor.category(tunnelUp ? "" : reason));
         // ADR-144: the authoritative connection state (the same one the state stream pushes).

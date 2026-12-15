@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.net.VpnService;
-import org.amnezia.awg.backend.GoBackend;
 
 /**
  * ADR-098/149: after a reboot ({@code BOOT_COMPLETED}) or an app update
@@ -23,12 +22,19 @@ public final class BootReceiver extends BroadcastReceiver {
         if (!RestoreTrigger.restoreAction(action)) return;
         boolean wanted = ClientApplication.wantsConnected(context);
         // prepare() is asked only when the user wants the VPN, as before.
-        boolean consent = wanted && VpnService.prepare(context) == null;
+        boolean consent;
+        try {
+            consent = wanted && VpnService.prepare(context) == null;
+        } catch (RuntimeException unavailable) {
+            // A binder failure is not a revocation. The ordinary startup check can retry.
+            return;
+        }
         RestoreTrigger.Decision decision = RestoreTrigger.decide(action, wanted, consent);
         log(context, decision, action);
         switch (decision) {
             case CLEAR_INTENT:
-                ClientApplication.setWantsConnected(context, false); // Consent revoked while off.
+                if (context.getApplicationContext() instanceof ClientApplication app)
+                    app.restoreConsentRevoked();
                 return;
             case RESTORE:
                 break;
@@ -36,12 +42,13 @@ public final class BootReceiver extends BroadcastReceiver {
                 return;
         }
         try {
-            Intent restore = new Intent(context, GoBackend.VpnService.class)
-                    .setAction(GoBackend.VpnService.RESTORE_ACTION);
-            if (android.os.Build.VERSION.SDK_INT >= 26) context.startForegroundService(restore);
-            else context.startService(restore);
+            Intent restore = EngineAssembly.recoveryIntent(context);
+            if (restore == null) return;
+            if ((android.os.Build.VERSION.SDK_INT >= 26 ? context.startForegroundService(restore)
+                    : context.startService(restore)) == null) throw new IllegalStateException();
         } catch (RuntimeException refused) {
-            // Background start refused by the OS; the user can reconnect from the app.
+            if (context.getApplicationContext() instanceof ClientApplication app)
+                app.foregroundRefused();
         }
     }
 

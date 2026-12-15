@@ -47,6 +47,13 @@
  
  import org.amnezia.awg.backend.BackendException.Reason;
  import org.amnezia.awg.backend.Tunnel.State;
+@@ -47,5 +47,5 @@
+     private static final String TAG = "AmneziaWG/GoBackend";
+     @Nullable private static AlwaysOnCallback alwaysOnCallback;
+-    private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
++    private static volatile GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
+     private final Context context;
+     @Nullable private Config currentConfig;
 @@ -98,7 +98,7 @@
       * @return {@link State} associated with the given tunnel.
       */
@@ -177,7 +184,9 @@
                  context.startService(new Intent(context, VpnService.class));
              }
  
-@@ -346,7 +381,7 @@
+@@ -346,7 +381,9 @@
++            if (!service.usable())
++                throw new BackendException(Reason.UNABLE_TO_START_VPN);
              service.setOwner(this);
  
              if (currentTunnelHandle != -1) {
@@ -186,7 +195,7 @@
                  return;
              }
  
-@@ -359,7 +394,7 @@
+@@ -359,7 +396,7 @@
                          continue;
                      if (ep.getResolved().orElse(null) == null) {
                          if (i < DNS_RESOLUTION_RETRIES - 1) {
@@ -195,7 +204,7 @@
                              Thread.sleep(1000);
                              continue dnsRetry;
                          } else
-@@ -417,7 +452,7 @@
+@@ -417,7 +454,7 @@
              try (final ParcelFileDescriptor tun = builder.establish()) {
                  if (tun == null)
                      throw new BackendException(Reason.TUN_CREATION_ERROR);
@@ -204,7 +213,7 @@
                  currentTunnelHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
              }
              if (currentTunnelHandle < 0)
-@@ -426,13 +461,17 @@
+@@ -426,13 +463,17 @@
              currentTunnel = tunnel;
              currentConfig = config;
  
@@ -226,7 +235,7 @@
                  return;
              }
              stopStatusJob();
-@@ -454,7 +493,9 @@
+@@ -454,7 +495,10 @@
       * system's Always-On VPN mode.
       */
      public interface AlwaysOnCallback {
@@ -234,24 +243,54 @@
 +        void alwaysOnTriggered(VpnService service);
 +        void alwaysOnStopped(VpnService service);
 +        void serviceCreated(VpnService service);
++        void foregroundRefused();
      }
  
      // TODO: When we finally drop API 21 and move to API 24, delete this and replace with the ordinary CompletableFuture.
-@@ -490,6 +531,8 @@
+@@ -490,6 +534,19 @@
       * {@link android.net.VpnService} implementation for {@link GoBackend}
       */
      public static class VpnService extends android.net.VpnService {
 +        /** Explicit restore request from the app (boot); handled like an Always-on start. */
 +        public static final String RESTORE_ACTION = "org.amnezia.awg.backend.action.RESTORE";
++        private volatile boolean foregroundReady;
++        private volatile boolean revoked;
++
++        public boolean usable() { return foregroundReady && !revoked; }
++        public boolean wasRevoked() { return revoked; }
++
++        @Override public void onRevoke() {
++            revoked = true; // Binder thread: no UI, no network and no re-prepare here.
++            super.onRevoke();
++        }
++
          @Nullable private GoBackend owner;
  
          public Builder getBuilder() {
-@@ -498,13 +541,37 @@
+@@ -498,13 +555,55 @@
  
          @Override
          public void onCreate() {
 -            vpnService.complete(this);
              super.onCreate();
++            try {
++                promote();
++                foregroundReady = true;
++            } catch (final RuntimeException refused) {
++                // Never publish an unpromoted service, even to a late onStartCommand.
++                if (alwaysOnCallback != null)
++                    alwaysOnCallback.foregroundRefused();
++                stopSelf();
++                return;
++            }
++            // ADR-149: every instance, including one the app started, so the app can protect()
++            // its own renewal sockets under Lockdown; cleared again by alwaysOnStopped.
++            if (alwaysOnCallback != null)
++                alwaysOnCallback.serviceCreated(this);
++            vpnService.complete(this);
++        }
++
++        private void promote() {
 +            android.app.NotificationManager notifications = getSystemService(android.app.NotificationManager.class);
 +            if (Build.VERSION.SDK_INT >= 26) {
 +                notifications.deleteNotificationChannel("i011");
@@ -262,7 +301,7 @@
 +                ? new android.app.Notification.Builder(this, "detourvpn.vpn") : new android.app.Notification.Builder(this);
 +            // The app may ship a monochrome status icon; the platform lock is the fallback.
 +            int icon = getResources().getIdentifier("ic_stat_vpn", "drawable", getPackageName());
-+            notification.setContentTitle("DetourVPN включён")
++            notification.setContentTitle("DetourVPN · Служба VPN")
 +                .setContentText("Нажмите, чтобы открыть приложение")
 +                .setSmallIcon(icon != 0 ? icon : android.R.drawable.ic_lock_lock)
 +                .setShowWhen(false).setOngoing(true);
@@ -271,37 +310,42 @@
 +                notification.setContentIntent(android.app.PendingIntent.getActivity(this, 0, launch,
 +                    android.app.PendingIntent.FLAG_IMMUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT));
 +            startForeground(11, notification.build());
-+            // ADR-149: every instance, including one the app started, so the app can protect()
-+            // its own renewal sockets under Lockdown; cleared again by alwaysOnStopped.
-+            if (alwaysOnCallback != null)
-+                alwaysOnCallback.serviceCreated(this);
-+            vpnService.complete(this);
          }
  
          @Override
          public void onDestroy() {
++            if (!foregroundReady) {
++                super.onDestroy();
++                return;
++            }
++            foregroundReady = false;
              if (owner != null) {
 +              synchronized (owner) {
                  final Tunnel tunnel = owner.currentTunnel;
                  if (tunnel != null) {
                      if (owner.currentTunnelHandle != -1)
-@@ -515,6 +582,9 @@
+@@ -515,6 +614,9 @@
                      tunnel.onStateChange(State.DOWN);
                  }
              }
 +              }
+             vpnService = vpnService.newIncompleteFuture();
 +            if (alwaysOnCallback != null)
 +                alwaysOnCallback.alwaysOnStopped(this);
-             vpnService = vpnService.newIncompleteFuture();
              super.onDestroy();
          }
-@@ -522,12 +592,16 @@
+@@ -522,12 +624,20 @@
          @Override
          public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
-             vpnService.complete(this);
+-            vpnService.complete(this);
++            if (!usable()) {
++                stopSelf(startId);
++                return START_NOT_STICKY;
++            }
 -            if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
 -                Log.d(TAG, "Service started by Always-on VPN feature");
-+            final boolean restore = intent != null && RESTORE_ACTION.equals(intent.getAction());
++            final boolean restore = intent != null && (RESTORE_ACTION.equals(intent.getAction())
++                    || SERVICE_INTERFACE.equals(intent.getAction()));
 +            if (restore || intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
 +
                  if (alwaysOnCallback != null)

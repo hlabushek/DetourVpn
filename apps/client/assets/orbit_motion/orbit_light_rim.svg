@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1280" viewBox="0 0 1280 1280">
+  <defs>
+    <linearGradient id="rim" x1="0%" y1="88%" x2="100%" y2="0%">
+      <stop offset="0" stop-color="#9a62cb" stop-opacity=".2" />
+      <stop offset=".5" stop-color="#fbd0ec" stop-opacity=".45" />
+      <stop offset="1" stop-color="#dc679b" stop-opacity="1" />
+    </linearGradient>
+  </defs>
+  <path d="M245 690 C245 594 325 513 433 495 C536 478 570 396 685 396 C793 396 831 466 884 506 C945 549 999 596 999 688 C999 799 903 889 792 889 C734 889 694 869 625 869 C555 869 526 889 461 889 C341 889 245 799 245 690 Z" fill="none" stroke="url(#rim)" stroke-width="9" opacity=".22" />
+  <path d="M245 690 C245 594 325 513 433 495 C536 478 570 396 685 396 C793 396 831 466 884 506 C945 549 999 596 999 688 C999 799 903 889 792 889 C734 889 694 869 625 869 C555 869 526 889 461 889 C341 889 245 799 245 690 Z" fill="none" stroke="url(#rim)" stroke-width="3.5" opacity=".84" />
+</svg>

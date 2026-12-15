@@ -70,9 +70,11 @@ void main() {
       return match!.group(1)!;
     }
 
-    Set<String> values(String source, String quote) => RegExp(
-      '$quote([a-z_]+)$quote',
-    ).allMatches(source).map((match) => match.group(1)!).toSet();
+    Set<String> values(String source, String quote) =>
+        RegExp('$quote([a-z_]+)$quote')
+            .allMatches(source)
+            .map((match) => match.group(1)!)
+            .toSet();
 
     final dartErrors = values(
       sourceBlock(dartSource, r'const _reportableErrors = <String>\{(.*?)\}'),
@@ -116,9 +118,10 @@ void main() {
           r'diagnosticHints = <String, String>\{(.*?)\n\};',
         ),
       ))
-        m.group(1)!: RegExp(
-          r"'([^']*)'",
-        ).allMatches(m.group(2)!).map((x) => x.group(1)!).join(),
+        m.group(1)!: RegExp(r"'([^']*)'")
+            .allMatches(m.group(2)!)
+            .map((x) => x.group(1)!)
+            .join(),
     };
     final javaHintBlock = sourceBlock(
       javaSource,
@@ -128,9 +131,10 @@ void main() {
       for (final m in RegExp(
         r'"([a-z_]+)",\s*((?:"[^"]*"\s*\+?\s*)+)',
       ).allMatches(javaHintBlock))
-        m.group(1)!: RegExp(
-          r'"([^"]*)"',
-        ).allMatches(m.group(2)!).map((x) => x.group(1)!).join(),
+        m.group(1)!: RegExp(r'"([^"]*)"')
+            .allMatches(m.group(2)!)
+            .map((x) => x.group(1)!)
+            .join(),
     };
     expect(dartHints, isNotEmpty);
     expect(javaHints, equals(dartHints));
@@ -177,7 +181,7 @@ void main() {
         expect(report.text, contains('Время с handshake: m5_to_30'));
         expect(report.text, contains('Окно: open'));
         expect(report.text, contains('Смена сети: recent'));
-        expect(report.text, contains('окно не удалось продлить'));
+        expect(report.text, contains('Окно не удалось продлить'));
         expect(report.text, isNot(contains('unknown')));
       }
     },
@@ -190,6 +194,7 @@ void main() {
       'native_watchdog_restart',
       'native_renewal',
       'native_restore',
+      'native_restore_api',
     ]) {
       final report = DiagnosticReport.fromError('native_down', stage);
       expect(report.stage, stage);
@@ -206,7 +211,7 @@ void main() {
     );
     expect(
       diagnosticHintKey('native_down', 'native_watchdog_restart'),
-      'tunnel_dropped',
+      'watchdog_restart',
     );
     expect(
       diagnosticHintKey('native_down', 'native_restore'),
@@ -236,10 +241,10 @@ void main() {
     expect(report.handshakeAge, isNull);
     expect(report.window, isNull);
     expect(report.networkChange, isNull);
-    expect(report.text, contains('Android остановил туннель'));
+    expect(report.text, contains('Туннель перестал работать'));
   });
 
-  test('hint key follows the code, renewal stages win over network codes', () {
+  test('specific causes win over the generic renewal stage', () {
     expect(
       diagnosticHintKey('vpn_revoked', 'tunnel_monitor'),
       'vpn_permission',
@@ -247,7 +252,7 @@ void main() {
     expect(diagnosticHintKey('session_expired', 'unknown'), 'login_needed');
     expect(
       diagnosticHintKey('network_unavailable', 'window_renewal'),
-      'renewal_failed',
+      'network_lost',
     );
     expect(
       diagnosticHintKey('network_unavailable', 'tunnel_monitor'),
@@ -257,6 +262,26 @@ void main() {
       diagnosticHintKey('lease_expired', 'tunnel_monitor'),
       'window_ended',
     );
+    expect(diagnosticHintKey('rate_limited', 'native_renewal'), 'server_busy');
+    expect(
+      diagnosticHintKey('insufficient_quota', 'window_advance'),
+      'quota_out',
+    );
+    expect(
+      diagnosticHintKey('vpn_revoked', 'native_watchdog_restart'),
+      'vpn_permission',
+    );
+    final watchdog = DiagnosticReport.fromError(
+      'native_down',
+      'native_watchdog_restart',
+      handshake: 'confirmed',
+      window: 'ended',
+    );
+    expect(
+      watchdog.text,
+      contains('Автовосстановление не подтвердило работу туннеля'),
+    );
+    expect(watchdog.text, isNot(contains('Android остановил')));
     expect(diagnosticHintKey('invalid_response', 'unknown'), 'general');
     for (final key in [
       'vpn_permission',
@@ -266,6 +291,7 @@ void main() {
       'quota_out',
       'renewal_failed',
       'tunnel_dropped',
+      'watchdog_restart',
       'window_ended',
       'general',
     ]) {

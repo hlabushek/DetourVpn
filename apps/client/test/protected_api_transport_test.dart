@@ -31,15 +31,18 @@ void main() {
       final factory = protectedApiSocketFactory(Uri.parse(origin), provider);
       final accepted = server.first;
       final task = await factory(Uri.parse('$origin/api/v1/nodes'), null, null);
-      final socket = await task.socket;
+      final rejected = expectLater(
+        task.socket,
+        throwsA(isA<SocketException>()),
+      );
       final relaySocket = await accepted;
-      final preface = await utf8.decoder
-          .bind(relaySocket)
-          .transform(const LineSplitter())
-          .first
+      final preface = await relaySocket
+          .expand<int>((bytes) => bytes)
+          .take(ascii.encode('DETOUR-RELAY/1 $token\r\n').length)
+          .toList()
           .timeout(const Duration(seconds: 1));
 
-      expect(preface, 'DETOUR-RELAY/1 $token');
+      expect(ascii.decode(preface), 'DETOUR-RELAY/1 $token\r\n');
       expect(provider.calls, 1);
 
       await expectLater(
@@ -56,7 +59,8 @@ void main() {
       );
       expect(provider.calls, 1);
 
-      socket.destroy();
+      task.cancel();
+      await rejected;
       relaySocket.destroy();
       await server.close();
     },

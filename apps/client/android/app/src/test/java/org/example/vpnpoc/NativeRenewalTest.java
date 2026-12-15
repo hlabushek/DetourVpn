@@ -58,6 +58,77 @@ public class NativeRenewalTest {
         assertFalse(p.due(890000, 10)); // reset counter starts a fresh baseline
     }
 
+    @Test public void confirmedPostResumesGetOnlyUntilBoundedFallback() {
+        var p = plan(3600);
+        String key = p.beginIntent(1000);
+        assertTrue(p.needsPost(1000));
+        p.noteAccepted(C, R, key, 2, 1200);
+        assertFalse(p.needsPost(3200));
+        assertEquals(key, p.beginIntent(3200));
+        assertEquals(1000, p.intentAtElapsed);
+        assertEquals(1, p.generation); // POST is never authority to advance.
+        assertEquals(W, p.windowId);
+        assertFalse(p.needsPost(41199));
+        assertTrue(p.needsPost(41200)); // Node never acknowledged; allow same-key replay.
+        assertEquals(key, p.beginIntent(41200));
+        p.noteAccepted(C, R, key, 2, 41400);
+        p.forgetAcceptance(); // Old generation still active.
+        assertTrue(p.needsPost(41401));
+        assertEquals(key, p.beginIntent(41401));
+    }
+
+    @Test public void unconfirmedOrWrongHoldCannotSuppressTheRequest() {
+        var p = plan(3600);
+        String key = p.beginIntent(1000);
+        p.noteAccepted(R, R, key, 2, 1500);
+        p.noteAccepted(C, C, key, 2, 1500);
+        p.noteAccepted(C, R, W, 2, 1500);
+        p.noteAccepted(C, R, key, 1, 1500);
+        p.noteAccepted(C, R, key, 2, 999);
+        assertTrue(p.needsPost(2000));
+        assertEquals(key, p.beginIntent(2000));
+        assertEquals(1000, p.intentAtElapsed);
+    }
+
+    @Test public void rateLimitSurvivesQueuedWakesAndAdoptionClearsIntentState() {
+        var p = plan(3600);
+        String key = p.beginIntent(1000);
+        assertEquals(0, p.rateLimitWaitMs(1000));
+        p.rateLimited(1200, 0);
+        assertEquals(4000, p.rateLimitWaitMs(1200));
+        assertEquals(2000, p.rateLimitWaitMs(3200));
+        assertEquals(0, p.rateLimitWaitMs(5200));
+        assertTrue(p.needsPost(5200)); // POST rejected; retry same key.
+        p.noteAccepted(C, R, key, 2, 5300);
+        p.rateLimited(5400, 0);
+        assertEquals(8000, p.rateLimitWaitMs(5400));
+        assertFalse(p.needsPost(13400)); // GET rejected: do not repeat the accepted POST.
+        p.rateLimited(13500, 1);
+        assertEquals(20000, p.rateLimitWaitMs(13500));
+        p.rateLimited(33600, 1);
+        assertEquals(20000, p.rateLimitWaitMs(33600));
+        assertEquals(key, p.beginIntent(53600));
+        assertEquals(1000, p.intentAtElapsed);
+        p.noteAccepted(C, R, key, 2, 53700);
+        p.adopted(2, key, 0);
+        assertTrue(p.needsPost(53800));
+        assertEquals(0, p.rateLimitWaitMs(53800));
+        assertNotEquals(key, p.beginIntent(53800));
+        p.rateLimited(54000, 0);
+        assertEquals(4000, p.rateLimitWaitMs(54000));
+    }
+
+    @Test public void throttleOrPendingNeverResurrectAnExpiredGrant() {
+        var p = plan(90);
+        String key = p.beginIntent(1000);
+        p.noteAccepted(C, R, key, 2, 2000);
+        p.rateLimited(84000, 0);
+        assertEquals(key, p.beginIntent(88000));
+        assertThrows(IllegalStateException.class, () -> p.adopt(C, R, key, 2,
+                "2026-11-10T21:00:00Z", "2026-11-10T21:01:30Z", 88000,
+                NativeRenewal.parseUtcMillis("2026-11-10T21:01:27Z")));
+    }
+
     @Test public void intentKeyIsStableAcrossRetries() {
         NativeRenewal p = plan(900);
         String key = p.beginIntent(1000);
@@ -153,5 +224,94 @@ public class NativeRenewalTest {
         assertEquals(1000, NativeRenewal.restoreWakeDelayMs(7000));
         assertEquals(-1, NativeRenewal.restoreWakeDelayMs(6999));
         assertEquals(-1, NativeRenewal.restoreWakeDelayMs(0));
+    }
+
+    @Test public void burstTriggersBeforeHalfBudgetWithOneSecondAwakeSample() {
+        var p = plan(3600);
+        assertFalse(p.due(3_600_000, 0, true, 0));
+        long first = p.awakeDelayMs(3_600_000, true, true, true, 0);
+        assertEquals(1000, first);
+        // 50 Mbps after one second; only 1.68 s remains before the modeled 16 MiB ceiling.
+        long traffic = 6_250_000;
+        assertTrue(traffic < p.budgetBytes / 2);
+        assertTrue(p.due(3_599_000, traffic, true, first));
+        String intent = p.beginIntent(first);
+        assertEquals(intent, p.beginIntent(first + 1));
+    }
+
+    @Test public void tinyOrOldSamplesDoNotReserveEarly() {
+        var small = plan(3600);
+        assertFalse(small.due(3_600_000, 0, true, 0));
+        assertFalse(small.due(3_599_900, 2_000_000, true, 100));
+
+        var old = plan(3600);
+        assertFalse(old.due(3_600_000, 0, true, 0));
+        assertFalse(old.due(3_597_999, 6_250_000, true, 2001));
+        assertTrue(old.due(3_597_000, 8_388_608, true, 3000));
+    }
+
+    @Test public void unknownOrResetCountersDoNotCreateForecasts() {
+        var p = plan(3600);
+        assertFalse(p.due(3_600_000, 1_000_000, true, 0));
+        assertFalse(p.due(3_599_000, 3_000_000, true, 1000));
+        assertFalse(p.due(3_598_000, 2_000_000, true, 2000)); // Reset above the old baseline.
+        assertEquals(2_000_000, p.trafficBaseline);
+        assertFalse(p.due(3_597_000, -1, true, 3000));
+        assertFalse(p.due(3_596_000, 7_000_000, true, 4000)); // First valid sample after gap.
+        assertEquals(30_000, p.awakeDelayMs(3_596_000, true, true, false, 4000));
+        assertTrue(p.due(600_000, -1, true, 5000)); // Deadline fallback still works.
+    }
+
+    @Test public void fastSamplingTracksActiveTransferButLeavesIdleAndDeadlineAlarmsAlone() {
+        var p = plan(3600);
+        assertFalse(p.due(3_600_000, 0, true, 0));
+        assertEquals(30_000, p.awakeDelayMs(3_600_000, true, false, true, 0));
+        assertFalse(p.due(3_599_000, 1_000, true, 1000));
+        assertEquals(1000, p.awakeDelayMs(3_599_000, true, false, true, 1000));
+        assertEquals(30_000, p.awakeDelayMs(3_588_999, true, false, true, 11_001));
+        assertEquals(5000, p.awakeDelayMs(605_000, true, false, true, 11_001));
+        assertEquals(120_000, p.idleDelayMs(3_600_000, false));
+    }
+
+    @Test public void newGrantClearsRateButCountsBytesDuringRotation() {
+        var p = plan(3600);
+        assertFalse(p.due(3_600_000, 0, true, 0));
+        assertTrue(p.due(3_599_000, 6_250_000, true, 1000));
+        String next = p.beginIntent(1000);
+        p.adopted(2, next, 6_250_000);
+        assertFalse(p.due(3_600_000, 11_250_000, true, 1300));
+        assertTrue(p.due(3_599_000, 14_638_608, true, 2300));
+    }
+
+    @Test public void armedAlarmIsReusedOnlyWhileFutureAndTargetIsStable() {
+        assertTrue(NativeRenewal.sameAlarm(1500, 9000, 9100));
+        assertFalse(NativeRenewal.sameAlarm(9000, 9000, 9100));
+        assertFalse(NativeRenewal.sameAlarm(1500, 9000, 7500));
+        assertFalse(NativeRenewal.sameAlarm(1500, -1, 9000));
+    }
+
+    @Test public void actualExactRefusalKeepsEarlierFallbackLeadThroughWake() {
+        var p = plan(900);
+        assertFalse(p.due(780_000, -1, p.useExactAlarm(true)));
+        p.exactAlarmRefused();
+        assertFalse(p.useExactAlarm(true));
+        assertTrue(p.due(780_000, -1, p.useExactAlarm(true)));
+        assertEquals(120_000, p.idleDelayMs(900_000, p.useExactAlarm(true)));
+        String key = p.beginIntent(10);
+        p.rateLimited(10, 0);
+        // An early path signal still sees the same gate and cannot create another key.
+        assertEquals(3_000, p.rateLimitWaitMs(1_010));
+        assertEquals(key, p.beginIntent(1_010));
+        p.adopted(2, key, 0);
+        assertTrue(p.useExactAlarm(true));
+        assertFalse(p.useExactAlarm(false));
+    }
+
+    @Test public void slowNetworkCannotSpendTheRetryMarginTwice() {
+        long left = NativeRenewal.remainingAfterIo(17_000, 100, 10_100);
+        assertEquals(7_000, left);
+        assertEquals(-1, NativeRenewal.burstDelayMs(1, 10_000, left));
+        assertEquals(1_000, plan(900).backoffMs(left, 0.9));
+        assertEquals(0, NativeRenewal.remainingAfterIo(17_000, 100, 17_200));
     }
 }

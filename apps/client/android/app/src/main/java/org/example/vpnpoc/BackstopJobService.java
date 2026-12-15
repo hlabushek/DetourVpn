@@ -18,27 +18,38 @@ import android.content.Context;
 public final class BackstopJobService extends JobService {
     static final int JOB_ID = 0x0de7_0001;
 
+    // Only one periodic job ID. Use a fresh identity per run, not the shared ID.
+    private volatile Object activeRun;
+
     @Override public boolean onStartJob(JobParameters params) {
-        ((ClientApplication) getApplication()).backstop(() -> jobFinished(params, false));
+        Object run = new Object();
+        activeRun = run;
+        ((ClientApplication) getApplication()).backstop(() -> activeRun == run, () -> {
+            if (activeRun != run) return;
+            activeRun = null;
+            jobFinished(params, false);
+        });
         return true; // Work continues on the application worker thread.
     }
 
     @Override public boolean onStopJob(JobParameters params) {
+        activeRun = null;
         return false; // Periodic: the next period runs anyway.
     }
 
     /** Schedules the periodic job if it is not scheduled yet. Never throws. */
-    static void ensureScheduled(Context context) {
+    static boolean ensureScheduled(Context context) {
         try {
             JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-            if (scheduler == null || scheduler.getPendingJob(JOB_ID) != null) return;
-            scheduler.schedule(new JobInfo.Builder(JOB_ID,
+            if (scheduler == null) return false;
+            if (scheduler.getPendingJob(JOB_ID) != null) return true;
+            return scheduler.schedule(new JobInfo.Builder(JOB_ID,
                     new ComponentName(context, BackstopJobService.class))
                     .setPeriodic(DozeSurvival.BACKSTOP_PERIOD_MS)
                     .setPersisted(true) // survives a reboot (RECEIVE_BOOT_COMPLETED is declared)
-                    .build());
+                    .build()) == JobScheduler.RESULT_SUCCESS;
         } catch (RuntimeException unavailable) {
-            // Alarms, callbacks and the app itself still drive recovery.
+            return false; // Retry later; never mark an absent job as scheduled.
         }
     }
 

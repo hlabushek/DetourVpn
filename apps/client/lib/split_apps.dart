@@ -292,17 +292,38 @@ class _SplitAppsState extends State<SplitAppsScreen>
     final value = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
+        key: const ValueKey('add-domain-dialog'),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        constraints: const BoxConstraints(maxWidth: 520),
+        scrollable: true,
         title: const Text('Добавить домен'),
-        content: TextField(
-          controller: domainController,
-          autofocus: true,
-          autocorrect: false,
-          enableSuggestions: false,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (value) => Navigator.of(context).pop(value),
-          decoration: const InputDecoration(
-            hintText: 'example.org или *.ru',
-            helperText: 'Без https://, пути и порта',
+        content: SizedBox(
+          width: 440,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: domainController,
+                autofocus: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (value) => Navigator.of(context).pop(value),
+                decoration: const InputDecoration(
+                  labelText: 'Домен или маска',
+                  hintText: 'example.org',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'example.org — только этот адрес\n'
+                '*.example.org — домен и его поддомены\n'
+                'Без https://, пути и порта',
+              ),
+            ],
           ),
         ),
         actions: [
@@ -546,7 +567,9 @@ class _SplitAppsState extends State<SplitAppsScreen>
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Разделение трафика')),
+    appBar: AppBar(
+      title: Text(isWindowsClient ? 'Разделение трафика' : 'Маршрутизация'),
+    ),
     bottomNavigationBar: buildSaveStatus(),
     body: loading
         ? const Center(child: CircularProgressIndicator())
@@ -554,6 +577,17 @@ class _SplitAppsState extends State<SplitAppsScreen>
             ignoring: saving,
             child: Column(
               children: [
+                if (!isWindowsClient && !domainRouting)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                      child: Text(
+                        'Приложения',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                  ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
                   child: SwitchListTile.adaptive(
@@ -595,8 +629,10 @@ class _SplitAppsState extends State<SplitAppsScreen>
                   padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
                   child: Text(
                     domainRouting
-                        ? 'Правила действуют для приложений и доменов. В режиме «только выбранное» выбери хотя бы одно приложение или домен. Домен определяется по имени в соединении и DNS-запросе: если программа использует зашифрованный DNS, ECH или кеш, правило может не сработать.'
-                        : 'Правила действуют для приложений. В режиме «только выбранное» выбери хотя бы одно приложение. Маршрутизация по доменам в этой бете недоступна.',
+                        ? 'Правила действуют для приложений и доменов. В режиме «только выбранное» выбери хотя бы одно приложение или домен. Правило применяется к имени, видимому в новом соединении. Если имя скрыто или соединение уже открыто, отдельное правило может не сработать.'
+                        : isWindowsClient
+                        ? 'Правила действуют для приложений. В режиме «только выбранное» выбери хотя бы одно приложение. Маршрутизация по доменам в этой бете недоступна.'
+                        : 'Маршрутизация по доменам в этой бете недоступна.',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),

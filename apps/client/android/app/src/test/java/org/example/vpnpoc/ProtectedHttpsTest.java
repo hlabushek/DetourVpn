@@ -99,34 +99,71 @@ public class ProtectedHttpsTest {
                 () -> parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n"));
     }
 
-    @Test public void aRefusedProtectNeverConnects() throws Exception {
+    private final java.util.concurrent.ScheduledExecutorService timer =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+
+    @org.junit.After public void releaseTimer() { timer.shutdownNow(); }
+
+    @Test public void aRefusedProtectNeverConnectsOrResolves() throws Exception {
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             server.setSoTimeout(300);
             AtomicInteger asked = new AtomicInteger();
-            IOException failure = assertThrows(IOException.class, () -> ProtectedHttps.open(
+            ProtectedHttps.Lookup unavailable = left -> { throw new AssertionError("unexpected DNS"); };
+            IOException failure = assertThrows(IOException.class, () -> ProtectedHttps.withSocket(
                     socket -> { asked.incrementAndGet(); return false; },
-                    "127.0.0.1", server.getLocalPort(), 1000));
+                    server.getLocalPort(), 1000, 2000, timer, unavailable, raw -> null));
             assertEquals("socket_protection_failed", failure.getMessage());
             assertEquals(1, asked.get());
             assertThrows("nothing reached the server", java.net.SocketTimeoutException.class, server::accept);
-            assertThrows(IOException.class,
-                    () -> ProtectedHttps.open(null, "127.0.0.1", server.getLocalPort(), 1000));
+            assertThrows(IOException.class, () -> ProtectedHttps.withSocket(null,
+                    server.getLocalPort(), 1000, 2000, timer, unavailable, raw -> null));
         }
     }
 
     @Test public void protectRunsOnTheUnconnectedSocketBeforeConnect() throws Exception {
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             AtomicBoolean unconnectedWhenProtected = new AtomicBoolean();
-            try (Socket socket = ProtectedHttps.open(s -> {
+            ProtectedHttps.withSocket(s -> {
                 unconnectedWhenProtected.set(!s.isConnected());
                 return true;
-            }, "127.0.0.1", server.getLocalPort(), 1000)) {
+            }, server.getLocalPort(), 1000, 2000, timer, left -> server.getInetAddress(), socket -> {
                 assertTrue(unconnectedWhenProtected.get());
                 assertTrue(socket.isConnected());
-                assertEquals(new InetSocketAddress("127.0.0.1", server.getLocalPort()),
+                assertEquals(new InetSocketAddress(server.getInetAddress(), server.getLocalPort()),
                         socket.getRemoteSocketAddress());
                 server.accept().close();
-            }
+                return null;
+            });
+        }
+    }
+
+    @Test public void protectedPathCannotRemainBlockedUntilPerReadTimeout() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            long start = System.nanoTime();
+            AtomicBoolean connected = new AtomicBoolean();
+            assertThrows(IOException.class, () -> ProtectedHttps.withSocket(s -> true,
+                    server.getLocalPort(), 10_000, 300, timer, left -> server.getInetAddress(), raw -> {
+                        connected.set(true);
+                        try (Socket paused = server.accept()) {
+                            return ProtectedHttps.parse(raw.getInputStream());
+                        }
+                    }));
+            long ms = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(connected.get());
+            assertTrue("timed abort in " + ms, ms >= 200 && ms < 5_000);
+        }
+    }
+
+    @Test public void dnsThatOutlivesTheBudgetCannotFallThroughToConnect() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(250);
+            assertThrows(java.net.SocketTimeoutException.class, () -> ProtectedHttps.withSocket(
+                    raw -> true, server.getLocalPort(), 1_000, 100, timer, left -> {
+                        assertTrue(left > 0 && left <= 100);
+                        Thread.sleep(150);
+                        return server.getInetAddress();
+                    }, raw -> { throw new AssertionError("expired call"); }));
+            assertThrows(java.net.SocketTimeoutException.class, server::accept);
         }
     }
 }

@@ -222,4 +222,71 @@ public class TunnelWatchdogTest {
         assertEquals(TunnelWatchdog.Action.RESTART,
                 w.decide(400_000 + TunnelWatchdog.NETWORK_GAP_MS, 400_000, true, false));
     }
+
+    @Test public void aSettlingPathCannotBeRestartedByTheOldStallRule() {
+        var w = new TunnelWatchdog();
+        w.tunnelUp(0);
+        w.networkChanged(200_000, 0);
+        assertEquals(TunnelWatchdog.Action.NONE, w.decide(200_200, -1, true));
+        assertEquals(TunnelWatchdog.Action.RESTART, w.decide(200_500, -1, true));
+    }
+
+    @Test public void realHandshakeJustAfterRestartMustNotCostANewLease() {
+        var w = new TunnelWatchdog();
+        var clock = new HandshakeClock();
+        w.tunnelUp(0);
+        w.networkChanged(100_300, 0);
+        long restart = 100_800;
+        assertTrue(w.shouldRestart(restart, -1, true));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            w.restarted(restart);
+            long proof = restart + 50; // first handshake before the next wall second
+            long observed = restart + 300; // read just after crossing that second
+            long followUp = restart + TunnelWatchdog.NETWORK_GAP_MS;
+            clock.ageMs(proof, observed, observed);
+            long age = clock.ageMs(proof, followUp, followUp);
+            var action = w.decide(followUp, age, true);
+            assertNotEquals(TunnelWatchdog.Action.NEW_LEASE, action);
+            if (action == TunnelWatchdog.Action.NONE) break;
+            restart = followUp;
+        }
+        assertEquals(-1, w.pendingNetworkDelayMs(restart + 30_000));
+    }
+
+    @Test public void oldHandshakeInSameSecondCannotVerifyANewPath() {
+        var w = new TunnelWatchdog();
+        var clock = new HandshakeClock();
+        w.tunnelUp(0);
+        w.networkChanged(100_200, 0);
+        long proof = 100_100;
+        long age = clock.ageMs(proof, 100_750, 100_750);
+        assertEquals(TunnelWatchdog.Action.RESTART, w.decide(100_750, age, true));
+    }
+
+    @Test public void slowEstablishDoesNotConsumeTheNewSocketsVerificationBudget() {
+        var w = new TunnelWatchdog();
+        w.tunnelUp(0);
+        w.networkChanged(90_000, 0);
+        assertTrue(w.shouldRestart(91_000, -1, true));
+        w.restarted(91_000);
+        w.restartCompleted(108_000); // synchronous establish outlived the usual gap
+        assertEquals(15_000, w.pendingNetworkDelayMs(108_000));
+        assertEquals(TunnelWatchdog.Action.NONE, w.decide(108_001, -1, true));
+        // A handshake recorded during establishment still proves the successful restart.
+        assertEquals(TunnelWatchdog.Action.NONE, w.decide(123_000, 16_000, true));
+        assertEquals(-1, w.pendingNetworkDelayMs(123_000));
+    }
+
+    @Test public void sameTimestampOrMissingEvidenceNeverProvesAReplacement() {
+        var w = new TunnelWatchdog();
+        w.tunnelUp(0);
+        w.networkChanged(100_000, 0);
+        assertTrue(w.shouldRestart(100_500, 500, true));
+        w.restarted(100_500);
+        w.restartCompleted(100_600);
+        assertTrue(w.shouldRestart(115_600, -1, true));
+        w.restarted(115_600);
+        w.restartCompleted(115_700);
+        assertEquals(TunnelWatchdog.Action.NEW_LEASE, w.decide(130_700, 15_100, true));
+    }
 }

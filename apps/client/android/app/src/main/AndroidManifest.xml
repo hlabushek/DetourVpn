@@ -21,7 +21,8 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="false" android:theme="@style/DetourTheme">
         <service android:name="org.amnezia.awg.backend.GoBackend$VpnService"
-            android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE">
+            android:exported="false" android:stopWithTask="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
                 android:value="${supportsAlwaysOn}" tools:replace="android:value" />
         </service>
@@ -34,10 +35,35 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- ADR-215: launcher receives immutable capabilities only. No public toggle entry. -->
+        <receiver android:name="org.example.vpnpoc.DetourWidgets$Orbit"
+            android:exported="false" android:label="@string/widget_orbit">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_orbit" />
+        </receiver>
+        <receiver android:name="org.example.vpnpoc.DetourWidgets$Route"
+            android:exported="false" android:label="@string/widget_route">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_route" />
+        </receiver>
+        <activity android:name="org.example.vpnpoc.WidgetActionActivity"
+            android:exported="false" android:noHistory="true" android:excludeFromRecents="true"
+            android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <!-- ADR-213: only System UI may bind. Updates only while the tile is visible. -->
+        <service android:name="org.example.vpnpoc.VpnTileService" android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:icon="@drawable/ic_quick_vpn" android:label="DetourVPN">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
         <receiver android:name="org.example.vpnpoc.RenewAlarmReceiver" android:exported="false" />
         <!-- ADR-147: foreground only during a recovery gap (VPN wanted, no tunnel up). -->
         <service android:name="org.example.vpnpoc.RecoveryCompanionService"
-            android:exported="false" android:foregroundServiceType="systemExempted" />
+            android:exported="false" android:stopWithTask="false"
+            android:foregroundServiceType="systemExempted" />
         <!-- ADR-147: periodic 15-minute recovery backstop; bound only by the system. -->
         <service android:name="org.example.vpnpoc.BackstopJobService"
             android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />

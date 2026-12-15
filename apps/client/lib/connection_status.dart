@@ -25,9 +25,9 @@ String? handshakeStatusText(int? ageSec, {int elapsedMs = 0}) {
   return 'Последний handshake ${shortDurationText(ageSec + elapsedMs ~/ 1000)} назад';
 }
 
-/// «Следующее продление через 40 с» until the current window's renewal starts (renewal begins
-/// [renewLeadMs] before the window ends), then «Идёт продление окна». Null when the window time
-/// is unknown or over, or windows are not renewed.
+/// Countdown for the time-based renewal policy. The timer going past the
+/// threshold does not prove a request is in flight: the owner may be waiting
+/// for an alarm, a network, or a retry. Null if the time or policy is unknown.
 String? renewalStatusText(
   int? remainingMs,
   int? renewLeadMs, {
@@ -37,7 +37,7 @@ String? renewalStatusText(
   final remaining = remainingMs - elapsedMs;
   if (remaining <= 0) return null;
   final untilRenewal = remaining - renewLeadMs;
-  if (untilRenewal <= 0) return 'Идёт продление окна';
+  if (untilRenewal <= 0) return 'Ожидает продления окна';
   // Round up, so the line never says «через 0 с» while renewal has not started.
   return 'Следующее продление через ${shortDurationText((untilRenewal + 999) ~/ 1000)}';
 }

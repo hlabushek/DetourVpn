@@ -232,9 +232,33 @@ void main() {
       await tester.tap(find.text('Отключить VPN'));
       await tester.pumpAndSettle();
 
-      // Error state: the TEST ONLY API refuses the next tunnel.
-      api.nodes.rejectCreate = 'quota_exhausted';
-      await tester.tap(find.text('Подключить'));
+      // TEST ONLY: render an explicit failure rather than relying on a
+      // second tap immediately after closing the previous demo connection.
+      final failed =
+          ConnectionController(PreviewApi(_demoQuota()), FakeNative())
+            ..phase = ConnectionPhase.failed
+            ..error = 'handshake_not_established';
+      addTearDown(failed.dispose);
+      await host(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: orbitTheme(brightness),
+          home: Scaffold(
+            appBar: AppBar(title: const Text('DetourVpn')),
+            body: OrbitBackdrop(
+              child: ConnectionScreen(
+                controller: failed,
+                onSignOut: () async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Ошибка подключения'), findsOneWidget);
+      expect(
+        tester.widget<OrbitBlob>(find.byType(OrbitBlob)).state,
+        OrbitState.error,
+      );
       await snap('$b-09-home-error');
 
       // Guest profile and empty catalog, rendered standalone.

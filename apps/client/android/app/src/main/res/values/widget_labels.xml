@@ -1,0 +1,10 @@
+<resources>
+    <string name="widget_orbit">DetourVPN · Затмение</string>
+    <string name="widget_route">DetourVPN · Маршрут</string>
+    <string name="widget_orbit_hint">Статус и кнопка VPN</string>
+    <string name="widget_route_hint">Статус, расположение сервера и кнопка VPN</string>
+    <string name="widget_open">Открыть приложение ›</string>
+    <string name="widget_status">Отключено</string>
+    <string name="widget_connect">Включить VPN</string>
+    <string name="widget_brand">DetourVPN</string>
+</resources>

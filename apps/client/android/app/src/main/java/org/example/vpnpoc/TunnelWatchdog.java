@@ -116,7 +116,9 @@ final class TunnelWatchdog {
     Action decide(long now, long handshakeAgeMs, boolean usableNetwork, boolean staleRestarts) {
         if (upSince < 0 || !usableNetwork) return Action.NONE; // a pending change waits
         if (handshakeAgeMs >= 0 && handshakeAgeMs <= FRESH_MS) attempts = 0;
-        if (networkChangedAt >= 0 && now - networkChangedAt >= SETTLE_MS) {
+        // An old stall cannot bypass the settle period of a newly selected path.
+        if (networkChangedAt >= 0 && now - networkChangedAt < SETTLE_MS) return Action.NONE;
+        if (networkChangedAt >= 0) {
             long sinceChange = now - networkChangedAt;
             boolean handshakeAfterChange = handshakeAgeMs >= 0 && handshakeAgeMs < sinceChange;
             if (handshakeAfterChange) {
@@ -150,6 +152,10 @@ final class TunnelWatchdog {
         lastRestart = now;
         lastWasNetwork = false;
     }
+
+    /** Allow the full verification interval after the synchronous SDK operation returns.
+     * Keep networkChangedAt at entry: the first new handshake may occur during establish(). */
+    void restartCompleted(long now) { lastRestart = Math.max(lastRestart, now); }
 
     void restarted(long now) {
         lastRestart = now;

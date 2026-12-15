@@ -90,6 +90,9 @@ void main() {
     tester,
   ) async {
     await mountAndOpen(tester);
+    expect(find.text('Маршрутизация'), findsOneWidget);
+    expect(find.text('Приложения'), findsOneWidget);
+    expect(find.text('Домены'), findsNothing);
 
     await tester.enterText(find.byType(TextField), 'video');
     await tester.pumpAndSettle();

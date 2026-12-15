@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show WidgetsFlutterBinding;
 
 import 'api.dart';
 import 'connection.dart';
@@ -12,9 +13,12 @@ import 'window_connection.dart';
 
 const _recoveryChannel = MethodChannel('project.vpn/tunnel.v1');
 
-/// Runs only after Android starts the VPN service in Always-on mode.
+/// Runs only in the protected service owner, including a validated cold shortcut.
 /// A stored node ID is a preference; a fresh API session and lease are required.
 Future<void> runAlwaysOnRecovery() async {
+  // ADR-219: this is a new engine, not the UI isolate. Set up its binary
+  // messenger before the first encrypted session-store channel call.
+  WidgetsFlutterBinding.ensureInitialized();
   final store = PlatformSessionStore();
   final native = PlatformTunnel();
   await _runAlwaysOnRecovery(
@@ -22,6 +26,7 @@ Future<void> runAlwaysOnRecovery() async {
     native: native,
     readSelectedNode: native.readSelectedNode,
     takeFailoverRequest: _takeFailoverRequest,
+    expectedOrigin: const String.fromEnvironment('VPN_API_ORIGIN'),
     createApi: (origin, sessionStore) => Api.protected(
       origin,
       relayProvider: PlatformProtectedRelayProvider(),
@@ -64,11 +69,13 @@ Future<void> runAlwaysOnRecoveryWithDependencies({
   required Future<String?> Function() readSelectedNode,
   required Api Function(Uri origin, SessionStore store) createApi,
   Future<bool> Function() takeFailoverRequest = _noFailover,
+  String? expectedOrigin,
 }) => _runAlwaysOnRecovery(
   store: store,
   native: native,
   readSelectedNode: readSelectedNode,
   takeFailoverRequest: takeFailoverRequest,
+  expectedOrigin: expectedOrigin,
   createApi: createApi,
 );
 
@@ -77,6 +84,7 @@ Future<void> _runAlwaysOnRecovery({
   required WindowNative native,
   required Future<String?> Function() readSelectedNode,
   required Future<bool> Function() takeFailoverRequest,
+  required String? expectedOrigin,
   required Api Function(Uri origin, SessionStore store) createApi,
 }) async {
   Api? api;
@@ -85,6 +93,9 @@ Future<void> _runAlwaysOnRecovery({
     final saved = await store.read();
     final rawOrigin = saved?['origin'];
     if (rawOrigin is! String) throw const ClientError('session_missing');
+    if (expectedOrigin != null && rawOrigin != expectedOrigin) {
+      throw const ClientError('invalid_origin');
+    }
     final origin = Uri.tryParse(rawOrigin);
     if (origin == null) throw const ClientError('invalid_origin');
 
@@ -92,22 +103,33 @@ Future<void> _runAlwaysOnRecovery({
     await api.restoreSession();
     if (!api.authenticated) throw const ClientError('session_expired');
 
-    controller = WindowConnectionController(
+    final owner = controller = WindowConnectionController(
       api,
       native,
       pollInterval: const Duration(seconds: 3),
     );
+    // Install stop before catalogue/admission. A stop during bootstrap invalidates the
+    // controller version as well as native's generation. Never hand off a cancelled attempt.
+    Future<bool>? closing;
+    registerRecoveryWake(
+      _recoveryChannel,
+      owner.refresh,
+      stop: () => closing ??= closeRecoveryOwner(owner),
+    );
     await controller.refreshNodes();
+    if (closing != null) return;
     if (controller.nodesError != null) {
       throw const ClientError('node_validation_failed');
     }
     final savedNode = await readSelectedNode();
+    if (closing != null) return;
     if (savedNode == null) throw const ClientError('window_node_required');
     // ADR-148: after the probe ladder gave up on the saved node (owner opt-in only), this one
     // window uses another available node. The saved choice itself is not changed.
     final failover = await takeFailoverRequest()
         ? failoverNode(controller.nodes, savedNode)
         : null;
+    if (closing != null) return;
     final selected = failover ?? savedNode;
     controller.selectNode(selected);
     if (controller.selectedNode != selected) {
@@ -116,13 +138,11 @@ Future<void> _runAlwaysOnRecovery({
 
     // connect() reconciles/revokes prior server state and creates a fresh v3 lease.
     await controller.connect();
+    if (closing != null) return;
     if (controller.phase == ConnectionPhase.failed || !controller.hasLease) {
       throw const ClientError('recovery_failed');
     }
     await _recoveryChannel.invokeMethod<void>('bootstrapComplete');
-    // ADR-121: native wakes this engine with an allow-while-idle alarm while the phone dozes;
-    // the normal refresh then renews the window while the CPU is held awake.
-    registerRecoveryWake(_recoveryChannel, controller.refresh);
 
     // Keep the controller alive to renew the lease and enforce its monotonic deadline.
     await Completer<void>().future;
@@ -149,13 +169,30 @@ Future<void> _runAlwaysOnRecovery({
   }
 }
 
-/// ADR-121: answers native `wake` calls with one refresh; any other incoming call is ignored.
+/// Native already fenced the user stop. Keep the same controller for idempotent settlement,
+/// including a bounded wait for 202. On failure the next admission must still reconcile.
+@visibleForTesting
+Future<bool> closeRecoveryOwner(WindowConnectionController owner) async {
+  await owner.disconnect(user: false);
+  for (var i = 0; owner.remotePending && i < 5; i++) {
+    await Future<void>.delayed(const Duration(seconds: 1));
+    if (owner.remotePending) await owner.retryRevoke();
+  }
+  return !owner.hasLease &&
+      !owner.remotePending &&
+      !owner.disconnecting &&
+      owner.error != 'native_disconnect_failed';
+}
+
+/// ADR-121/219: the private native owner can wake or explicitly stop this controller.
 @visibleForTesting
 void registerRecoveryWake(
   MethodChannel channel,
-  Future<void> Function() refresh,
-) {
+  Future<void> Function() refresh, {
+  Future<bool> Function()? stop,
+}) {
   channel.setMethodCallHandler((call) async {
+    if (call.method == 'userStop' && stop != null) return stop();
     if (call.method == 'wake') await refresh();
     return null;
   });

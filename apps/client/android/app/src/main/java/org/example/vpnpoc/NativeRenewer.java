@@ -67,6 +67,10 @@ final class NativeRenewer {
         final URI origin;
         final String token;
         final long appGeneration;
+        long alarmAt = -1;
+        boolean alarmIsExact;
+        boolean recheckQueued;
+        long lastRecheck = Long.MIN_VALUE / 2;
         State(NativeRenewal plan, URI origin, String token, long appGeneration) {
             this.plan = plan; this.origin = origin; this.token = token;
             this.appGeneration = appGeneration;
@@ -77,8 +81,15 @@ final class NativeRenewer {
 
     boolean active() { return state != null; }
 
+    /** Display only: time-based policy for this window; null when native does not renew. */
+    Long statusRenewLeadMs() {
+        State current = state;
+        return current == null ? null
+                : current.plan.renewBeforeMs(current.plan.useExactAlarm(exactAlarmAllowed()));
+    }
+
     /** Called on the app worker thread right after connectWindow succeeded. */
-    void start(Map<String, Object> args, long appGeneration) {
+    synchronized void start(Map<String, Object> args, long appGeneration) {
         URI origin = URI.create((String) args.get("origin"));
         if (!"https".equals(origin.getScheme()) || origin.getHost() == null
                 || origin.getRawUserInfo() != null || origin.getRawQuery() != null
@@ -101,13 +112,33 @@ final class NativeRenewer {
         io.execute(() -> tick(started));
     }
 
-    void stop() {
+    // Serialize ownership and alarm changes only, never HTTP or a call into the app worker.
+    // An obsolete finish must not stop a replacement, nor an old schedule re-arm after stop.
+    synchronized void stop() {
         state = null;
+        if (next != null) next.cancel(false);
+        next = null;
+        try { alarms().cancel(alarmIntent()); }
+        catch (RuntimeException unavailable) {
+            // State is already invalid. Alarm failure must not abort the caller's disconnect.
+            app.log("renew_alarm_cancel_failed");
+        }
+    }
+
+    /** Recheck a sleeping retry on a usable handover. Keep the same intent and HTTP 429 gate. */
+    synchronized void pathRestored() {
+        State current = state;
+        if (current == null || current.recheckQueued) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - current.lastRecheck < ConnectionSupervisor.FRESH_GAP_MS) return;
+        current.recheckQueued = true;
+        current.lastRecheck = now;
         io.execute(() -> {
-            if (next != null) next.cancel(false);
-            next = null;
+            synchronized (NativeRenewer.this) {
+                current.recheckQueued = false;
+            }
+            tick(current);
         });
-        alarms().cancel(alarmIntent());
     }
 
     /**
@@ -120,7 +151,10 @@ final class NativeRenewer {
         io.execute(() -> {
             try {
                 State current = state;
-                if (current != null) run(current);
+                if (current != null) {
+                    current.alarmAt = -1;
+                    run(current, true);
+                }
             } finally {
                 release(lock);
             }
@@ -128,13 +162,7 @@ final class NativeRenewer {
     }
 
     private void tick(State s) {
-        if (state != s) return;
-        PowerManager.WakeLock lock = acquire();
-        try {
-            run(s);
-        } finally {
-            release(lock);
-        }
+        if (state == s) run(s, false);
     }
 
     private PowerManager.WakeLock acquire() {
@@ -155,27 +183,43 @@ final class NativeRenewer {
         catch (RuntimeException ignored) { /* Released by its timeout. */ }
     }
 
-    /** One wake-up: up to {@link NativeRenewal#BURST_ATTEMPTS} attempts (ADR-118), then the alarm. */
-    private void run(State s) {
-        long wakeStart = SystemClock.elapsedRealtime();
-        for (int attempts = 1; ; attempts++) {
-            long remaining = attempt(s, wakeStart);
-            if (remaining < 0 || state != s) return;
-            long delay = NativeRenewal.burstDelayMs(attempts,
-                    SystemClock.elapsedRealtime() - wakeStart, remaining);
-            if (delay < 0) { retry(s, remaining); return; }
-            try {
-                Thread.sleep(delay);
-            } catch (InterruptedException stopped) {
-                Thread.currentThread().interrupt();
-                return;
+    /** A local idle sample does not need a wake lock; network attempts and retries do. */
+    private final class AttemptWake implements AutoCloseable {
+        private boolean covered;
+        private PowerManager.WakeLock own;
+        AttemptWake(boolean alarmAlreadyHoldsLock) { covered = alarmAlreadyHoldsLock; }
+        void cover() {
+            if (!covered) {
+                covered = true;
+                own = acquire();
             }
-            if (state != s) return;
+        }
+        @Override public void close() { release(own); }
+    }
+
+    /** One wake-up: up to {@link NativeRenewal#BURST_ATTEMPTS} attempts (ADR-118), then the alarm. */
+    private void run(State s, boolean alarmAlreadyHoldsLock) {
+        long wakeStart = SystemClock.elapsedRealtime();
+        try (AttemptWake wake = new AttemptWake(alarmAlreadyHoldsLock)) {
+            for (int attempts = 1; ; attempts++) {
+                long remaining = attempt(s, wakeStart, wake);
+                if (remaining < 0 || state != s) return;
+                long delay = NativeRenewal.burstDelayMs(attempts,
+                        SystemClock.elapsedRealtime() - wakeStart, remaining);
+                if (delay < 0) { retry(s, remaining); return; }
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (state != s) return;
+            }
         }
     }
 
     /** Returns -1 when this wake-up is settled (renewed, idle, stopped), else the window time left. */
-    private long attempt(State s, long wakeStart) {
+    private long attempt(State s, long wakeStart, AttemptWake wake) {
         long remaining;
         long traffic;
         try {
@@ -195,27 +239,51 @@ final class NativeRenewer {
             return -1;
         }
         if (remaining <= 0) { finish(s, "lease_expired"); return -1; }
+        if (state != s) return -1;
         NativeRenewal plan = s.plan;
-        boolean exact = exactAlarmAllowed(); // ADR-147: the margin follows the alarm kind.
-        if (!plan.due(remaining, traffic, exact)) {
-            schedule(s, Math.min(plan.idleDelayMs(remaining, exact), NativeRenewal.AWAKE_CHECK_MS),
+        boolean exact = plan.useExactAlarm(exactAlarmAllowed());
+        long now = SystemClock.elapsedRealtime();
+        long wait = plan.rateLimitWaitMs(now);
+        if (wait > 0) {
+            long delay = Math.min(wait, remaining);
+            schedule(s, delay, delay, delay);
+            return -1;
+        }
+        if (!plan.due(remaining, traffic, exact, now)) {
+            schedule(s, plan.awakeDelayMs(remaining, exact, traffic >= 0 && interactive(),
+                            traffic >= 0, now),
                     plan.idleDelayMs(remaining, exact), plan.idleDelayMs(remaining, false));
             return -1;
         }
-        String key = plan.beginIntent(SystemClock.elapsedRealtime());
+        wake.cover();
+        String key = plan.beginIntent(now);
         try {
-            JSONObject body = new JSONObject()
-                    .put("previous_window_id", plan.windowId)
-                    .put("idempotency_key", key)
-                    .put("budget_bytes", plan.budgetBytes)
-                    .put("window_seconds", plan.windowSeconds);
-            Response posted = call(s, "POST", "/native-renew", body);
-            if (refused(posted.status)) { finish(s, posted.code()); return -1; }
-            if (posted.status != 202) return remaining;
+            if (plan.needsPost(now)) {
+                JSONObject body = new JSONObject()
+                        .put("previous_window_id", plan.windowId)
+                        .put("idempotency_key", key)
+                        .put("budget_bytes", plan.budgetBytes)
+                        .put("window_seconds", plan.windowSeconds);
+                Response posted = call(s, "POST", "/native-renew", body);
+                if (refused(posted.status)) { finish(s, posted.code()); return -1; }
+                if (posted.status == 429) return limited(s, now, remaining);
+                if (posted.status != 202)
+                    return NativeRenewal.remainingAfterIo(remaining, now, SystemClock.elapsedRealtime());
+                // The POST can echo an idempotent hold. Only GET proves it is current and active.
+                JSONObject held = posted.json.optJSONObject("window");
+                String phase = posted.json.optString("state");
+                if (held != null && plan.connection.equals(posted.json.optString("id"))
+                        && ("pending".equals(phase) || "active".equals(phase))) {
+                    plan.noteAccepted(held.optString("connection_id"), held.optString("runtime_id"),
+                            held.optString("window_id"), held.optLong("generation", -1),
+                            SystemClock.elapsedRealtime());
+                }
+            }
             for (int poll = 0; poll < PENDING_POLLS && state == s
                     && SystemClock.elapsedRealtime() - wakeStart < PENDING_BUDGET_MS; poll++) {
                 Response status = call(s, "GET", "/native", null);
                 if (refused(status.status)) { finish(s, status.code()); return -1; }
+                if (status.status == 429) return limited(s, now, remaining);
                 if (status.status == 200 && "active".equals(status.json.optString("state"))) {
                     JSONObject window = status.json.getJSONObject("window");
                     long generation = window.getLong("generation");
@@ -228,20 +296,24 @@ final class NativeRenewer {
                         app.advanceNative(s.appGeneration, plan.connection, plan.runtime,
                                 generation, end);
                         plan.adopted(generation, window.getString("window_id"), traffic);
-                        run(s);
+                        // A sustained download must not grow the stack across successful grants.
+                        long left = Math.max(0, end - SystemClock.elapsedRealtime());
+                        schedule(s, 0, plan.idleDelayMs(left, true),
+                                plan.idleDelayMs(left, false));
                         return -1;
                     }
                     if (generation != plan.generation) {
                         finish(s, "window_generation_conflict");
                         return -1;
                     }
+                    plan.forgetAcceptance();
                 } else if (status.status != 200) {
                     break;
                 }
                 Thread.sleep(PENDING_POLL_MS);
             }
-            // Accepted but not yet acknowledged by the node: the same key is re-sent next time.
-            return remaining;
+            // Retry GET while the acceptance hint is fresh, otherwise replay the same key.
+            return NativeRenewal.remainingAfterIo(remaining, now, SystemClock.elapsedRealtime());
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
             return -1;
@@ -250,8 +322,22 @@ final class NativeRenewer {
             return -1;
         } catch (Exception transientFailure) {
             // Network loss, DNS, TLS or malformed JSON: retry inside the window.
-            return remaining;
+            return NativeRenewal.remainingAfterIo(remaining, now, SystemClock.elapsedRealtime());
         }
+    }
+
+    /** Return to the scheduler instead of retrying against the same exhausted bucket. */
+    private long limited(State s, long sampleAt, long remaining) {
+        if (state != s) return -1;
+        long now = SystemClock.elapsedRealtime();
+        s.plan.rateLimited(now, ThreadLocalRandom.current().nextDouble());
+        app.log("native_renewal_wait", "rate_limited");
+        long left = NativeRenewal.remainingAfterIo(remaining, sampleAt, now);
+        if (left > 0) {
+            long delay = Math.min(left, s.plan.rateLimitWaitMs(now));
+            schedule(s, delay, delay, delay);
+        }
+        return -1; // The independent deadline check remains authoritative, even during backoff.
     }
 
     private static boolean refused(int status) {
@@ -263,7 +349,7 @@ final class NativeRenewer {
         schedule(s, delay, delay, delay);
     }
 
-    private void finish(State s, String reason) {
+    private synchronized void finish(State s, String reason) {
         if (state != s) return;
         stoppedReason = reason;
         app.log("native_renewal_stopped", reason); // ADR-144: a fixed reason code.
@@ -297,27 +383,50 @@ final class NativeRenewer {
      * SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM for a VPN app. Only SCHEDULE_EXACT_ALARM is declared;
      * USE_EXACT_ALARM is restricted by Play to alarm/calendar apps and is deliberately not used.
      */
-    private void schedule(State s, long awakeDelayMs, long exactAlarmDelayMs,
-            long inexactAlarmDelayMs) {
+    private void scheduleAwake(State s, long delayMs) {
         if (state != s) return;
         if (next != null) next.cancel(false);
-        next = io.schedule(() -> tick(s), awakeDelayMs, TimeUnit.MILLISECONDS);
+        next = io.schedule(() -> tick(s), delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void schedule(State s, long awakeDelayMs, long exactAlarmDelayMs,
+            long inexactAlarmDelayMs) {
+        if (state != s) return;
+        scheduleAwake(s, awakeDelayMs);
         long now = SystemClock.elapsedRealtime();
-        if (exactAlarmAllowed()) {
+        boolean exact = s.plan.useExactAlarm(exactAlarmAllowed());
+        if (s.alarmIsExact == exact && NativeRenewal.sameAlarm(now, s.alarmAt,
+                now + (s.alarmIsExact ? exactAlarmDelayMs : inexactAlarmDelayMs))) return;
+        s.alarmAt = -1;
+        if (exact) {
             try {
                 alarms().setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
                         now + exactAlarmDelayMs, alarmIntent());
+                s.alarmAt = now + exactAlarmDelayMs;
+                s.alarmIsExact = true;
                 return;
             } catch (RuntimeException refused) {
                 // SecurityException: the permission was revoked since the check. Fall back below.
+                s.plan.exactAlarmRefused();
                 app.log("renew_alarm_fallback", "exact_refused");
             }
         }
         try {
             alarms().setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
                     now + inexactAlarmDelayMs, alarmIntent());
+            s.alarmAt = now + inexactAlarmDelayMs;
+            s.alarmIsExact = false;
         } catch (RuntimeException ignored) {
             // The in-process schedule still runs while the CPU is awake.
+        }
+    }
+
+    private boolean interactive() {
+        try {
+            PowerManager power = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+            return power != null && power.isInteractive();
+        } catch (RuntimeException unavailable) {
+            return false;
         }
     }
 
@@ -392,7 +501,9 @@ final class NativeRenewer {
                 String host = ProtectedApiRelay.validateApiOrigin(s.origin);
                 byte[] bytes = body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8);
                 ProtectedHttps.Result result = ProtectedHttps.exchange(protector::protect, host,
-                        method, path, s.token, bytes, TIMEOUT_MS);
+                        method, path, s.token, bytes, TIMEOUT_MS, CALL_DEADLINE_MS, WATCHDOG,
+                        left -> resolveWithin(host, left, InetAddress::getAllByName)[0]);
+                if (result.status == 429) return new Response(429, new JSONObject());
                 return new Response(result.status,
                         result.body.isEmpty() ? new JSONObject() : new JSONObject(result.body));
             }
@@ -429,6 +540,7 @@ final class NativeRenewer {
                 try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
             }
             int status = connection.getResponseCode();
+            if (status == 429) return new Response(429, new JSONObject());
             InputStream stream = status >= 400 ? connection.getErrorStream()
                     : connection.getInputStream();
             String text = stream == null ? "" : read(stream);

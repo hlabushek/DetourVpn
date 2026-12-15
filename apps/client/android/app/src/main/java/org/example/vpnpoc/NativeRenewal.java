@@ -19,6 +19,9 @@ final class NativeRenewal {
     static final long MIN_BACKOFF_MS = 2000;
     static final long MAX_BACKOFF_MS = 60000;
     static final long AWAKE_CHECK_MS = 30000;
+    static final long ACTIVE_CHECK_MS = 1000;
+    private static final long ACTIVE_TRAFFIC_MS = 10000;
+    private static final long TRAFFIC_LOOKAHEAD_MS = 4000;
     /** ADR-118: attempts inside one wake-up, and the time from wake-up after which none starts. */
     static final int BURST_ATTEMPTS = 4;
     static final long BURST_BUDGET_MS = 30000;
@@ -47,7 +50,18 @@ final class NativeRenewal {
     /** Idempotency key of the renewal in flight; reused verbatim on every retry. */
     String intentKey;
     long intentAtElapsed;
+    // ADR-207: a matching HTTP 202 is a hint to resume polling, never permission to advance.
+    private long acceptedAt = -1;
+    private static final long POST_HINT_MS = 40000;
+    // A vendor can acknowledge the permission and still refuse the actual alarm. Do not
+    // use the tighter lead again until the next grant, even when the fallback alarm fires.
+    private volatile boolean exactRefused;
+    private long limitedUntil;
+    private int rateLimits;
     long trafficBaseline = -1;
+    private long trafficSample = -1;
+    private long trafficSampleAt = -1;
+    private long trafficAdvancedAt = -1;
     int failures;
 
     NativeRenewal(String connection, String runtime, String windowId, long generation,
@@ -94,14 +108,65 @@ final class NativeRenewal {
     boolean due(long remainingMs, long trafficBytes) { return due(remainingMs, trafficBytes, false); }
 
     boolean due(long remainingMs, long trafficBytes, boolean exactAlarm) {
+        return due(remainingMs, trafficBytes, exactAlarm, -1);
+    }
+
+    boolean due(long remainingMs, long trafficBytes, boolean exactAlarm, long nowMs) {
         if (intentKey != null) return true;
         if (remainingMs <= renewBeforeMs(exactAlarm)) return true;
-        if (trafficBytes < 0) return false;
-        if (trafficBaseline < 0 || trafficBytes < trafficBaseline) {
-            trafficBaseline = trafficBytes; // Missing or reset counters start a fresh baseline.
+        if (trafficBytes < 0) {
+            clearTrafficSamples();
             return false;
         }
-        return trafficBytes - trafficBaseline >= budgetBytes / 2;
+        if (trafficBaseline < 0 || trafficBytes < trafficBaseline || trafficBytes < trafficSample) {
+            trafficBaseline = trafficBytes;
+            clearTrafficSamples();
+        }
+        long used = trafficBytes - trafficBaseline;
+        long elapsed = nowMs >= 0 && trafficSampleAt >= 0 ? nowMs - trafficSampleAt : -1;
+        long delta = trafficSample < 0 ? 0 : trafficBytes - trafficSample;
+        if (nowMs >= 0 && nowMs > trafficSampleAt) {
+            if (delta > 0) trafficAdvancedAt = nowMs;
+            trafficSample = trafficBytes;
+            trafficSampleAt = nowMs;
+        }
+        if (used >= budgetBytes / 2) return true;
+
+        // ADR-204: a fresh burst can hit the gate before a half-budget sample plus server ACK.
+        // Look ahead only from a recent sample, and never reserve early for a tiny transfer.
+        // Here delta <= used < half of the bounded budget, so neither product can overflow.
+        return used >= budgetBytes / 4 && elapsed > 0 && elapsed <= 2 * ACTIVE_CHECK_MS
+                && delta * TRAFFIC_LOOKAHEAD_MS >= (budgetBytes - used) * elapsed;
+    }
+
+    private void clearTrafficSamples() {
+        trafficSample = -1;
+        trafficSampleAt = -1;
+        trafficAdvancedAt = -1;
+    }
+
+    /** In-process samples only; no extra idle alarms. Never fast-poll an unavailable counter. */
+    long awakeDelayMs(long remainingMs, boolean exactAlarm, boolean interactive,
+            boolean counterAvailable, long nowMs) {
+        boolean recentTraffic = trafficAdvancedAt >= 0 && nowMs >= trafficAdvancedAt
+                && nowMs - trafficAdvancedAt <= ACTIVE_TRAFFIC_MS;
+        long cap = counterAvailable && (interactive || recentTraffic)
+                ? ACTIVE_CHECK_MS : AWAKE_CHECK_MS;
+        return Math.min(idleDelayMs(remainingMs, exactAlarm), cap);
+    }
+
+    void exactAlarmRefused() { exactRefused = true; }
+
+    boolean useExactAlarm(boolean allowed) { return allowed && !exactRefused; }
+
+    /** A retry uses time left after the HTTP call and polling, not before them. */
+    static long remainingAfterIo(long remaining, long sampledAt, long now) {
+        return Math.max(0, remaining - Math.max(0, now - sampledAt));
+    }
+
+    /** Avoid re-arming an unchanged absolute alarm on each local sample. */
+    static boolean sameAlarm(long nowMs, long armedAtMs, long wantedAtMs) {
+        return armedAtMs > nowMs && Math.abs(armedAtMs - wantedAtMs) <= 1000;
     }
 
     /** Delay until the next check while nothing is due; the alarm uses the time-based part. */
@@ -142,6 +207,31 @@ final class NativeRenewal {
         return intentKey;
     }
 
+    /** Only a response for this exact intent suppresses duplicate POSTs on transient retries. */
+    void noteAccepted(String connectionId, String runtimeId, String newWindowId, long newGeneration,
+            long nowElapsed) {
+        if (intentKey != null && connection.equals(connectionId) && runtime.equals(runtimeId)
+                && intentKey.equals(newWindowId) && newGeneration == generation + 1
+                && nowElapsed >= intentAtElapsed) acceptedAt = nowElapsed;
+    }
+
+    boolean needsPost(long nowElapsed) {
+        return acceptedAt < 0 || nowElapsed < acceptedAt || nowElapsed - acceptedAt >= POST_HINT_MS;
+    }
+
+    /** A status still reporting the prior active grant contradicts the hint. Replay on retry. */
+    void forgetAcceptance() { acceptedAt = -1; }
+
+    /** HTTP 429: no in-wake burst; back off 4/8/16 s plus up to 25% jitter per intent. */
+    void rateLimited(long nowElapsed, double jitter) {
+        long base = 4000L << Math.min(rateLimits, 2);
+        rateLimits = Math.min(rateLimits + 1, 2);
+        limitedUntil = nowElapsed + base + (long) (base / 4 * Math.max(0, Math.min(jitter, 1)));
+    }
+
+    /** Also gates a second wake already queued by the alarm or in-process timer. */
+    long rateLimitWaitMs(long nowElapsed) { return Math.max(0, limitedUntil - nowElapsed); }
+
     /** Exponential backoff with jitter in [0, 1); never past the safety margin of the window. */
     long backoffMs(long remainingMs, double jitter) {
         failures = Math.min(failures + 1, 16);
@@ -178,8 +268,13 @@ final class NativeRenewal {
         generation = newGeneration;
         windowId = newWindowId;
         intentKey = null;
+        forgetAcceptance();
+        exactRefused = false;
+        limitedUntil = 0;
+        rateLimits = 0;
         failures = 0;
         trafficBaseline = trafficBytes;
+        clearTrafficSamples();
     }
 
     private static final Pattern UTC = Pattern.compile(

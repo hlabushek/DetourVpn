@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove"/>
+    <application android:label="DetourVPN · beta.48 проверка восстановления" tools:replace="android:label">
+        <service android:name="org.amnezia.awg.backend.GoBackend$VpnService" tools:node="remove"/>
+        <provider android:name="org.example.vpnpoc.UpdateApkProvider" tools:node="remove"/>
+        <service android:name="org.example.vpnpoc.LibboxVpnService"
+            android:exported="false" android:stopWithTask="false" android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="true"/>
+        </service>
+    </application>
+</manifest>
